@@ -56,6 +56,22 @@ cd cli && go test -race -count=1 ./...
 cargo test -p compute-agent
 ```
 
+## End-to-end check
+
+```bash
+make e2e-pooled-memory
+```
+
+This builds the agent, the control plane and the SDK example, starts a control
+plane and an agent on ephemeral ports, streams a 16 MiB file into pooled RAM with
+the example's `stream` mode, attaches to that allocation from a second process,
+verifies the SHA-256, checks that the lease is held while the writer is gone and
+released after `free`, and asserts that a wrong digest is rejected. CI runs the
+same script in the `pooled-memory-e2e` job, so a change that breaks remote
+allocation or streaming fails there too. `SIZE=67108864 make e2e-pooled-memory`
+uses a larger file; `scripts/e2e-pooled-memory.sh` takes the ports and binary
+paths as environment variables.
+
 ## Local run
 
 ```bash

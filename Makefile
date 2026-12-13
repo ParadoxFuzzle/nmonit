@@ -129,6 +129,11 @@ sdk-example: ## Build the Go SDK end-to-end example command
 .PHONY: test
 test: agent-test control-plane-test cli-test sdk-test ## Run all tests
 
+.PHONY: e2e-pooled-memory
+e2e-pooled-memory: agent-dev control-plane sdk-example ## Run the pooled-memory end-to-end check (starts a control plane and an agent)
+	@echo "$(GREEN)[e2e]$(NC) Streaming a file through pooled RAM..."
+	./scripts/e2e-pooled-memory.sh
+
 .PHONY: check-dead-symbols
 check-dead-symbols: ## Scan the repo for re-referenced removed symbols (catalog: scripts/dead-symbols.json)
 	@echo "$(GREEN)[lint]$(NC) Checking for dead symbols..."

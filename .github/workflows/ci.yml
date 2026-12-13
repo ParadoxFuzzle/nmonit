@@ -73,6 +73,36 @@ jobs:
         working-directory: sdk/go/examples/remote-memory
         run: go build ./... && go vet ./...
 
+  pooled-memory-e2e:
+    name: Pooled memory end to end
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: control-plane/go.mod
+          cache-dependency-path: control-plane/go.sum
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build agent, control plane and example
+        run: |
+          cargo build -p compute-agent
+          make control-plane sdk-example
+      - name: Stream a file into pooled RAM and read it back from another process
+        env:
+          E2E_LOG_DIR: ${{ runner.temp }}/e2e-logs
+        run: ./scripts/e2e-pooled-memory.sh
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pooled-memory-e2e-logs
+          path: ${{ runner.temp }}/e2e-logs
+          if-no-files-found: ignore
+
   rust-agent:
     name: Rust agent
     runs-on: ubuntu-latest
