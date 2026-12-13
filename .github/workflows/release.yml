@@ -160,8 +160,10 @@ jobs:
           fi
 
           gh release upload "${TAG}" dist/* --clobber --repo "${REPO}"
+          # `--draft=false` publishes a release left behind as a draft by an
+          # interrupted earlier run; without it every asset URL answers 404.
           gh release edit "${TAG}" --repo "${REPO}" \
-            --title "nmonit ${TAG}" --notes "${notes}"
+            --draft=false --title "nmonit ${TAG}" --notes "${notes}"
 
           # Trust the release, not the upload command.
           assets=$(gh release view "${TAG}" --repo "${REPO}" --json assets --jq '.assets[].name')
