@@ -141,22 +141,35 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -eu
+          tarballs=$(ls dist/*.tar.gz 2>/dev/null | wc -l)
+          ls -l dist
+          if [ "${tarballs}" -lt 6 ]; then
+            echo "::error::expected 6 tarballs in dist, found ${tarballs}"
+            exit 1
+          fi
+
           # The annotated tag message is the release description; it is written
           # next to the code it describes, unlike generated notes.
           notes=$(git tag -l --format='%(contents)' "${TAG}")
           [ -n "${notes}" ] || notes="Release ${TAG}."
-          if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" dist/* --clobber --repo "${REPO}"
-            gh release edit "${TAG}" --repo "${REPO}" \
-              --title "nmonit ${TAG}" --notes "${notes}"
-            echo "assets and notes replaced on the existing ${TAG} release"
-          else
-            gh release create "${TAG}" dist/* \
-              --repo "${REPO}" \
-              --title "nmonit ${TAG}" \
-              --verify-tag \
-              --notes "${notes}"
+
+          if ! gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+            gh release create "${TAG}" --repo "${REPO}" \
+              --title "nmonit ${TAG}" --verify-tag --notes "${notes}"
             echo "created the ${TAG} release"
+          fi
+
+          gh release upload "${TAG}" dist/* --clobber --repo "${REPO}"
+          gh release edit "${TAG}" --repo "${REPO}" \
+            --title "nmonit ${TAG}" --notes "${notes}"
+
+          # Trust the release, not the upload command.
+          assets=$(gh release view "${TAG}" --repo "${REPO}" --json assets --jq '.assets[].name')
+          printf 'assets on the release:\n%s\n' "${assets}"
+          uploaded=$(printf '%s\n' "${assets}" | grep -c '\.tar\.gz$' || true)
+          if [ "${uploaded}" -lt 6 ]; then
+            echo "::error::expected 6 tarballs on the release, found ${uploaded}"
+            exit 1
           fi
       - name: Summary
         run: |
