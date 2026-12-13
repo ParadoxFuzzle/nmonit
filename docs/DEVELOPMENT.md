@@ -142,6 +142,24 @@ The default output is `deploy/certs/`. The script creates a CA, a control-plane 
 
 Flags override the environment.
 
+## Releasing the binaries
+
+```bash
+git tag -a v0.3.0 -m "nmonit v0.3.0"
+git push origin v0.3.0
+```
+
+`.github/workflows/release.yml` builds `compute-agent` for linux amd64 and arm64
+and `compute` for linux/darwin on amd64/arm64, writes `SHA256SUMS.txt`, and
+attaches all of it to the GitHub Release for the tag. Pushing a tag again (or
+running the workflow by hand with an existing tag) replaces the assets in place
+instead of failing.
+
+Bump the versions before tagging, since the binaries report them:
+`[workspace.package] version` and `agent/Cargo.toml` for the agent, and the
+`version` variable in `cli/cmd/compute/main.go` for the CLI (the release build
+also passes `-X main.version`, but the default should match).
+
 ## Releasing the Go SDK
 
 The SDK is its own module (`sdk/go/nmonit`), so it is versioned with a

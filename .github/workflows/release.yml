@@ -1,0 +1,161 @@
+name: Release
+
+on:
+  push:
+    # Repo-level release tags only; the SDK's sdk/go/nmonit/vX.Y.Z tags do not match.
+    tags: ["v[0-9]*.[0-9]*.[0-9]*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to publish (for example v0.3.0)
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  agent:
+    name: Agent (linux ${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            arch: amd64
+          - target: aarch64-unknown-linux-gnu
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Install the arm64 linker
+        if: matrix.arch == 'arm64'
+        run: sudo apt-get install -y gcc-aarch64-linux-gnu
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Add the target
+        run: rustup target add ${{ matrix.target }}
+      - name: Build
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --release -p compute-agent --target ${{ matrix.target }}
+          "target/${{ matrix.target }}/release/compute-agent" --version
+      - name: Package
+        run: |
+          set -eu
+          name="nmonit-agent-${TAG}-linux-${{ matrix.arch }}"
+          mkdir -p "dist/${name}"
+          install -m755 "target/${{ matrix.target }}/release/compute-agent" "dist/${name}/compute-agent"
+          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+          rm -rf "dist/${name}"
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-${{ matrix.arch }}
+          path: dist/*.tar.gz
+
+  cli:
+    name: CLI (${{ matrix.goos }}-${{ matrix.goarch }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: darwin
+            goarch: amd64
+          - goos: darwin
+            goarch: arm64
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: cli/go.mod
+          cache-dependency-path: cli/go.sum
+      - name: Build
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+        run: |
+          set -eu
+          version="${TAG#v}"
+          bin="bin/compute"
+          [ "${GOOS}" = "windows" ] && bin="${bin}.exe"
+          mkdir -p bin
+          go build -trimpath -ldflags "-s -w -X main.version=${version}" -o "${bin}" ./cmd/compute
+          file "${bin}"
+      - name: Package
+        run: |
+          set -eu
+          name="nmonit-cli-${TAG}-${{ matrix.goos }}-${{ matrix.goarch }}"
+          mkdir -p "dist/${name}"
+          install -m755 bin/compute "dist/${name}/compute"
+          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+          rm -rf "dist/${name}"
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*.tar.gz
+
+  publish:
+    name: Publish the release
+    needs: [agent, cli]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          set -eu
+          cd dist
+          sha256sum *.tar.gz | tee SHA256SUMS.txt
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          echo "publishing ${TAG} from $(git rev-parse HEAD 2>/dev/null || echo 'the tagged commit')"
+          if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber --repo "${REPO}"
+            echo "assets replaced on the existing ${TAG} release"
+          else
+            gh release create "${TAG}" dist/* \
+              --repo "${REPO}" \
+              --title "nmonit ${TAG}" \
+              --verify-tag \
+              --generate-notes
+            echo "created the ${TAG} release"
+          fi
+      - name: Summary
+        run: |
+          {
+            echo "### nmonit ${TAG}"
+            echo
+            echo "| artifact | bytes |"
+            echo "| --- | --- |"
+            for f in dist/*.tar.gz; do
+              echo "| $(basename "$f") | $(stat -c%s "$f") |"
+            done
+          } >>"$GITHUB_STEP_SUMMARY"

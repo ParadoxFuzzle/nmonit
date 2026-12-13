@@ -6,6 +6,11 @@ All notable changes to the NMonit project.
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-13
+
+First release with resource pooling. Prebuilt agent and `compute` CLI binaries
+are attached to the release page, with `SHA256SUMS.txt`.
+
 ### Added
 
 - **Resource pooling — the agent now lends its hardware instead of only reporting it.** New `NodeService` (`proto/compute/v1/node.proto`) is served by every agent on `--listen-addr` and advertised to the control plane in `RegisterRequest.address`.
@@ -17,6 +22,7 @@ All notable changes to the NMonit project.
 - **CLI** — `pool`, `alloc`, `gpu-alloc`, `free`, `write`, `read`, `run`, `tasks`, `task`, `logs`, `cancel`. `compute run` propagates the remote process's exit code.
 - **Agent flags** — `--listen-addr`, `--advertise-addr`, `--pool-max-ram`, `--pool-max-vram`.
 - **Go SDK** (`sdk/go/nmonit`) — apps use pooled RAM through a normal `io` API instead of the CLI: `New(Config)` → `AllocateRAM`/`AllocateVRAM`/`Attach` → a `Segment` that implements `io.Reader`, `io.Writer`, `io.ReaderAt`, `io.WriterAt`, `io.Seeker` and `io.Closer`. Writes are chunked (default 8 MiB, configurable), reads are range-limited, and the API's error codes map to sentinel errors (`ErrNoCapacity`, `ErrUnknownAllocation`, `ErrOutOfRange`, `ErrClosed`).
+- **Release artifacts** — pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`, which builds `compute-agent` for linux amd64/arm64 and the `compute` CLI for linux/darwin on amd64/arm64, checksums them, and attaches the tarballs to a GitHub Release. The agent now reports its version with `--version`.
 - **CI exercises the pool end to end** — the `pooled-memory-e2e` job builds the agent, control plane and example on the runner, starts both processes, streams a 16 MiB file into pooled RAM with `stream`, reads it back from a second process by allocation ID, checks the lease is visible while held and gone after `free`, and fails if a wrong SHA-256 is accepted. `make e2e-pooled-memory` runs the same check locally (`scripts/e2e-pooled-memory.sh`).
 - **The Go SDK is installable** — it is a standalone module tagged on its own path (`sdk/go/nmonit/v0.1.0`), so `go get github.com/ParadoxFuzzle/nmonit/sdk/go/nmonit@v0.1.0` resolves the published code with no `replace` directive. It depends on nothing outside the standard library.
 - **TLS and per-node credentials for `NodeService`** — agents serve the node port over TLS with `--listen-tls-cert`/`--listen-tls-key`, and require a client certificate with `--listen-tls-client-ca` (mTLS). The control plane dials with `--node-ca-cert` (`--node-client-cert`/`--node-client-key` for mTLS, `--node-tls-server-name` to override the name checked). Plaintext clients get a TLS alert instead of a response.

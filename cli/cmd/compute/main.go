@@ -35,7 +35,7 @@ const (
 // version can be overridden at build time:
 //
 //	go build -ldflags "-X main.version=1.2.3"
-var version = "0.1.0"
+var version = "0.3.0"
 
 type options struct {
 	server  string

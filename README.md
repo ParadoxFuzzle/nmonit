@@ -67,6 +67,25 @@ The control plane is a single process. There is no scheduler, persistence layer,
 - **Docker + Docker Compose** — optional containerised stack
 - **buf** — only when regenerating protobuf code
 
+### Install a release
+
+Every tag publishes prebuilt binaries, so a node only needs a Rust toolchain if
+you build from source:
+
+```bash
+tag=v0.3.0
+base="https://github.com/ParadoxFuzzle/nmonit/releases/download/${tag}"
+curl -LO "${base}/nmonit-agent-${tag}-linux-amd64.tar.gz"
+curl -LO "${base}/SHA256SUMS.txt"
+sha256sum -c SHA256SUMS.txt --ignore-missing
+tar -xzf "nmonit-agent-${tag}-linux-amd64.tar.gz"
+sudo install -m755 "nmonit-agent-${tag}-linux-amd64/compute-agent" /usr/local/bin/
+```
+
+The same pattern covers `nmonit-cli-${tag}-<os>-<arch>.tar.gz` (linux and macOS,
+amd64 and arm64) and `nmonit-agent` for linux `arm64`, which is what a Jetson
+runs.
+
 ### Build and run locally
 
 ```bash

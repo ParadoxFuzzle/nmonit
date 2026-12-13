@@ -33,7 +33,7 @@ mod compute {
 
 /// CLI arguments for the node agent.
 #[derive(Parser, Debug)]
-#[command(name = "compute-agent")]
+#[command(name = "compute-agent", version)]
 #[command(about = "Distributed compute fabric node agent", long_about = None)]
 struct Args {
     /// Address of the control plane (host:port, e.g. "localhost:9000")
