@@ -128,7 +128,15 @@ cannot be limited instead of running them unthrottled.
 
 ### Use pooled RAM from Go
 
+The SDK is a standalone module, so there is no `replace` directive to add:
+
+```bash
+go get github.com/ParadoxFuzzle/nmonit/sdk/go/nmonit@v0.1.0
+```
+
 ```go
+import "github.com/ParadoxFuzzle/nmonit/sdk/go/nmonit"
+
 client, err := nmonit.New(nmonit.Config{
     Server: "https://control-plane:8443",
     APIKey: os.Getenv("NMONIT_API_KEY"),
@@ -173,6 +181,9 @@ compute free <id>                                    # when you are done with it
 
 `--keep` leaves a roundtrip allocation in place and prints its ID, so
 `compute read` can look at the same remote memory from the CLI.
+
+The example's own `go.mod` pins the SDK with a `replace` to `../../nmonit`, so it
+builds against the source in this repository rather than the tagged release.
 
 The CLI also accepts `NMONIT_SERVER`, `NMONIT_API_KEY`, and `NMONIT_CA_CERT`, and supports `--json` for scripting.
 

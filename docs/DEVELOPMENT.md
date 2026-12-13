@@ -126,6 +126,28 @@ The default output is `deploy/certs/`. The script creates a CA, a control-plane 
 
 Flags override the environment.
 
+## Releasing the Go SDK
+
+The SDK is its own module (`sdk/go/nmonit`), so it is versioned with a
+path-prefixed tag, separate from the repo's own `v0.x.y` release tags:
+
+```bash
+git tag -a sdk/go/nmonit/v0.1.0 -m "nmonit Go SDK v0.1.0"
+git push origin sdk/go/nmonit/v0.1.0
+```
+
+The tag must be semver and must point at a commit whose
+`sdk/go/nmonit/go.mod` declares the module path, otherwise `go get` cannot
+resolve the prefix to that directory. `proxy.golang.org` serves the tag on the
+first request; check what consumers will see with:
+
+```bash
+go list -m -versions github.com/ParadoxFuzzle/nmonit/sdk/go/nmonit
+```
+
+Bump the module version for SDK changes — a breaking API change needs a new
+major (`sdk/go/nmonit/v2.0.0`), while the binaries keep their own repo tags.
+
 ## Useful commands
 
 ```bash
