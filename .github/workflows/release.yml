@@ -138,16 +138,19 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -eu
-          echo "publishing ${TAG} from $(git rev-parse HEAD 2>/dev/null || echo 'the tagged commit')"
+          # The annotated tag message is the release description; it is written
+          # next to the code it describes, unlike generated notes.
           if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
             gh release upload "${TAG}" dist/* --clobber --repo "${REPO}"
-            echo "assets replaced on the existing ${TAG} release"
+            gh release edit "${TAG}" --repo "${REPO}" \
+              --title "nmonit ${TAG}" --notes-from-tag
+            echo "assets and notes replaced on the existing ${TAG} release"
           else
             gh release create "${TAG}" dist/* \
               --repo "${REPO}" \
               --title "nmonit ${TAG}" \
               --verify-tag \
-              --generate-notes
+              --notes-from-tag
             echo "created the ${TAG} release"
           fi
       - name: Summary
