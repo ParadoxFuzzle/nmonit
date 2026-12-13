@@ -16,14 +16,34 @@ service AgentService {
   // Agent sends periodic heartbeats; control plane sends instructions.
   rpc Heartbeat(stream HeartbeatRequest) returns (stream HeartbeatResponse);
 
-  // Control plane instructs agent to execute a task.
+  // Run a task on the cluster. The control plane schedules the task onto a
+  // node with the required free resources and executes it there through that
+  // node's NodeService. Returns once the node has accepted the task.
   rpc ExecuteTask(TaskSpec) returns (TaskAck);
 
-  // Request distributed memory allocation on this node.
+  // Live state of a task running on the cluster.
+  // (Named GetTaskStatus: an RPC named TaskStatus would shadow the TaskStatus
+  // message inside this service body.)
+  rpc GetTaskStatus(TaskStatusRequest) returns (TaskStatus);
+
+  // Captured stdout/stderr of a task running on the cluster.
+  rpc TaskOutput(TaskOutputRequest) returns (TaskOutputResponse);
+
+  // Kill a task running on the cluster.
+  rpc CancelTask(CancelTaskRequest) returns (TaskAck);
+
+  // Reserve real RAM on a cluster node. The control plane picks the node
+  // (or honours `node_id`) and allocates on that node's agent.
   rpc AllocateMemory(MemoryAllocRequest) returns (MemoryAllocResponse);
 
-  // Request GPU memory allocation on this node.
+  // Reserve real VRAM on a cluster node's GPU.
   rpc AllocateGPUMemory(GPUMemoryAllocRequest) returns (GPUMemoryAllocResponse);
+
+  // Copy bytes into a RAM or VRAM allocation held somewhere in the cluster.
+  rpc WriteMemory(WriteMemoryRequest) returns (WriteMemoryResponse);
+
+  // Copy bytes out of a RAM or VRAM allocation held somewhere in the cluster.
+  rpc ReadMemory(ReadMemoryRequest) returns (ReadMemoryResponse);
 
   // Free a previously allocated memory region.
   rpc FreeMemory(FreeMemoryRequest) returns (FreeMemoryResponse);
@@ -46,6 +66,15 @@ message RegisterResponse {
   string cluster_id = 2;            // UUID of the cluster
   string control_plane_leader = 3;  // Address of Raft leader
   uint64 heartbeat_interval_ms = 4; // How often to send heartbeats
+  // Per-node credential the agent must present on NodeService calls. It is
+  // minted by the control plane at registration and rotated on every
+  // re-registration, so one node's credential cannot be used against another.
+  string node_token = 5;
+  // How long node_token stays valid, in seconds (0 = the control plane never
+  // expires credentials). When it does expire, the control plane stops
+  // presenting the credential and asks the node to re-register, which issues a
+  // fresh one without restarting the agent.
+  int64 node_token_ttl_seconds = 6;
 }
 
 // --- Heartbeat ---
@@ -94,6 +123,13 @@ message TaskStatus {
   ResourceUtilization utilization = 3;
   int64 started_at_ns = 4;
   string error_message = 5;
+  int32 exit_code = 6;         // Process exit status once COMPLETED/FAILED
+  int64 finished_at_ns = 7;    // When the process exited (0 while running)
+  string node_id = 8;          // Node the task was scheduled onto
+  // True when the agent is actually holding the task to its scheduled CPU and
+  // RAM through a cgroup. False means it ran unthrottled (no cgroup support or
+  // no permission); the agent logs why.
+  bool limits_enforced = 9;
 }
 
 enum TaskState {
@@ -114,6 +150,7 @@ message MemoryAllocRequest {
   ConsistencyMode consistency = 3;
   bool use_hugepages = 4;
   int32 replication_factor = 5;     // How many nodes to replicate to
+  string node_id = 6;               // Pin to one node ("" = scheduler picks)
 }
 
 message ConsistencyMode {
@@ -153,6 +190,7 @@ message GPUMemoryAllocRequest {
   string allocation_id = 1;
   uint64 size_bytes = 2;
   int32 gpu_device_index = 3;       // Which GPU on the node (-1 for any)
+  string node_id = 4;               // Pin to one node ("" = scheduler picks)
 }
 
 message GPUMemoryAllocResponse {
@@ -177,4 +215,55 @@ message FreeGPUMemoryRequest {
 
 message FreeGPUMemoryResponse {
   bool success = 1;
+}
+
+// --- Shared task and memory messages ---
+//
+// AgentService (control plane side) and NodeService (agent side) expose the
+// same operations, so these messages are shared by both services.
+
+message TaskStatusRequest {
+  string task_id = 1;
+}
+
+message CancelTaskRequest {
+  string task_id = 1;
+}
+
+message TaskOutputRequest {
+  string task_id = 1;
+  // Truncate each stream to this many bytes (0 = server default, 1 MiB).
+  uint32 max_bytes = 2;
+}
+
+message TaskOutputResponse {
+  bool success = 1;
+  string stdout = 2;
+  string stderr = 3;
+  bool truncated = 4;
+  string error = 5;
+}
+
+message WriteMemoryRequest {
+  string allocation_id = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+}
+
+message WriteMemoryResponse {
+  bool success = 1;
+  uint64 bytes_written = 2;
+  string error = 3;
+}
+
+message ReadMemoryRequest {
+  string allocation_id = 1;
+  uint64 offset = 2;
+  uint64 length = 3;
+}
+
+message ReadMemoryResponse {
+  bool success = 1;
+  bytes data = 2;
+  string error = 3;
 }

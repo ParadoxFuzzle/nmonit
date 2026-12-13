@@ -13,13 +13,22 @@ CP_LOG="${CP_LOG:-/tmp/nmonit/control-plane.log}"
 AGENT_LOG="${AGENT_LOG:-/tmp/nmonit/agent.log}"
 AGENT_TOKEN="${AGENT_TOKEN:-}"
 API_KEY="${API_KEY:-}"
+# RAM this node lends to the cluster (0 = unlimited beyond available pages)
+POOL_MAX_RAM="${POOL_MAX_RAM:-3G}"
+POOL_MAX_VRAM="${POOL_MAX_VRAM:-0}"
+CLI_AUTH=""
+if [ -n "$API_KEY" ]; then
+    CLI_AUTH="--api-key $API_KEY"
+fi
 
 mkdir -p /tmp/nmonit
 
 # --- Cleanup ---
+# The bracket in the pattern keeps pkill from matching the shell that runs it.
 echo "Cleaning up old processes..."
-pkill -f "control-plane" 2>/dev/null || true
-ssh -o ConnectTimeout=5 "${JETSON_USER}@${JETSON_IP}" "pkill -f compute-agent" 2>/dev/null || true
+pkill -f "[b]in/control-plane" 2>/dev/null || true
+ssh -o ConnectTimeout=5 "${JETSON_USER}@${JETSON_IP}" \
+  "pkill -f '[/]tmp/compute-agent' 2>/dev/null || true" || true
 sleep 1
 
 # --- Build flags ---
@@ -53,16 +62,35 @@ if [ -n "$AGENT_TOKEN" ]; then
     AGENT_EXTRA="$AGENT_EXTRA --agent-token $AGENT_TOKEN"
 fi
 
-echo "Starting compute agent on Jetson..."
+# --- Deploy the agent for the node's architecture ---
+echo "Deploying compute agent to ${JETSON_IP}..."
+NODE_ARCH="$(ssh -o ConnectTimeout=5 "${JETSON_USER}@${JETSON_IP}" uname -m)"
+case "$NODE_ARCH" in
+  x86_64)  AGENT_BIN="${PROJECT_DIR}/target/release/compute-agent" ;;
+  aarch64) AGENT_BIN="${PROJECT_DIR}/target/aarch64-unknown-linux-gnu/release/compute-agent" ;;
+  *) echo "Unsupported node architecture: ${NODE_ARCH}"; exit 1 ;;
+esac
+if [ ! -x "$AGENT_BIN" ]; then
+  echo "Missing ${AGENT_BIN}"
+  echo "Build it first: make agent, plus the aarch64 target for ARM nodes."
+  exit 1
+fi
+
+echo "Starting compute agent on the node (${NODE_ARCH})..."
+ssh -o ConnectTimeout=5 "${JETSON_USER}@${JETSON_IP}" "mkdir -p /tmp/nmonit"
+scp -q "${AGENT_BIN}" "${JETSON_USER}@${JETSON_IP}:/tmp/compute-agent"
 ssh -o ConnectTimeout=5 "${JETSON_USER}@${JETSON_IP}" \
-  "source ~/.cargo/env 2>/dev/null || true; \
-   mkdir -p /tmp/nmonit; \
-   nohup ${PROJECT_DIR}/target/release/compute-agent \
+  "chmod +x /tmp/compute-agent; \
+   nohup /tmp/compute-agent \
      --control-plane http://${HOST_IP}:9000 \
      --log-level info \
+     --listen-addr 0.0.0.0:9100 \
+     --advertise-addr ${JETSON_IP}:9100 \
+     --pool-max-ram ${POOL_MAX_RAM:-3G} \
+     --pool-max-vram ${POOL_MAX_VRAM:-0} \
      ${AGENT_EXTRA} \
      > ${AGENT_LOG} 2>&1 &"
-echo "Agent started on Jetson"
+echo "Agent started on the node"
 
 # Wait for registration
 sleep 8
@@ -86,5 +114,12 @@ for n in nodes:
     m = n.get('memory', {})
     g = n.get('gpus', [])
     print(f\"  {n['node_id']} ({n.get('hostname', '?')}): {c.get('physical_cores', '?')} cores ({c.get('architecture', '?')}), {m.get('total_gb', 0):.1f} GB RAM, {len(g)} GPUs\")
+    print(f\"    pooled at: {n.get('address') or 'monitor-only'}\")
     print(f\"    Last heartbeat: {n.get('last_beat', '?')}\")
 "
+
+echo ""
+echo "=== POOLED CAPACITY ==="
+"${PROJECT_DIR}/bin/compute" \
+  --server http://localhost:8080 ${CLI_AUTH} pool 2>/dev/null || \
+  curl -s http://localhost:8080/api/v1/pool

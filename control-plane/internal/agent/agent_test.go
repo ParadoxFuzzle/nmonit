@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	computev1 "github.com/ParadoxFuzzle/control-plane/gen/compute/v1"
+	"github.com/ParadoxFuzzle/control-plane/internal/pool"
 	"github.com/ParadoxFuzzle/control-plane/internal/registry"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -97,7 +98,7 @@ func TestCheckAuth_WrongPrefix(t *testing.T) {
 
 func TestRegister_RejectsNilResources(t *testing.T) {
 	reg := registry.NewNodeRegistry()
-	s := NewAgentServer(reg, "cluster-test", "localhost:9000", "")
+	s := NewAgentServer(reg, pool.New(reg, ""), "cluster-test", "localhost:9000", "")
 
 	_, err := s.Register(context.Background(), &computev1.RegisterRequest{
 		NodeId:       "node-1",
@@ -114,7 +115,7 @@ func TestRegister_RejectsNilResources(t *testing.T) {
 
 func TestRegister_AcceptsResources(t *testing.T) {
 	reg := registry.NewNodeRegistry()
-	s := NewAgentServer(reg, "cluster-test", "localhost:9000", "")
+	s := NewAgentServer(reg, pool.New(reg, ""), "cluster-test", "localhost:9000", "")
 
 	resp, err := s.Register(context.Background(), &computev1.RegisterRequest{
 		NodeId:       "node-1",

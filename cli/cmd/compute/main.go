@@ -5,10 +5,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -26,6 +28,8 @@ import (
 const (
 	defaultServer    = "http://localhost:8080"
 	maxResponseBytes = 8 << 20
+	// maxRequestBody bounds payloads sent with `compute write`.
+	maxRequestBody = 32 << 20
 )
 
 // version can be overridden at build time:
@@ -113,6 +117,15 @@ func main() {
 	defer stop()
 
 	if err := newRootCmd().ExecuteContext(ctx); err != nil {
+		// A remote task's exit code becomes this process's exit code, so
+		// `compute run` works in scripts and Makefiles.
+		var status *exitStatus
+		if errors.As(err, &status) {
+			if status.message != "" {
+				fmt.Fprintln(os.Stderr, "compute:", status.message)
+			}
+			os.Exit(status.code)
+		}
 		fmt.Fprintln(os.Stderr, "compute:", err)
 		os.Exit(1)
 	}
@@ -133,7 +146,25 @@ func newRootCmd() *cobra.Command {
 	root.PersistentFlags().DurationVar(&opts.timeout, "timeout", 10*time.Second, "HTTP request timeout")
 	root.PersistentFlags().BoolVar(&opts.jsonOut, "json", false, "Print machine-readable JSON")
 
-	root.AddCommand(newHealthCmd(opts), newStatusCmd(opts), newWatchCmd(opts), newVersionCmd())
+	root.AddCommand(
+		newHealthCmd(opts),
+		newStatusCmd(opts),
+		newWatchCmd(opts),
+		newVersionCmd(),
+		// Pooling: cluster capacity, cross-node memory, cluster tasks.
+		newPoolCmd(opts),
+		newAllocCmd(opts),
+		newGPUAllocCmd(opts),
+		newFreeCmd(opts),
+		newWriteCmd(opts),
+		newReadCmd(opts),
+		newRunCmd(opts),
+		newTasksCmd(opts),
+		newTaskCmd(opts),
+		newLogsCmd(opts),
+		newCancelCmd(opts),
+		newRevokeCmd(opts),
+	)
 	return root
 }
 
@@ -253,16 +284,35 @@ func newVersionCmd() *cobra.Command {
 }
 
 func fetchJSON(opts *options, path string, out any) error {
+	return doJSON(opts, http.MethodGet, path, nil, out)
+}
+
+// doJSON performs one REST call against the control plane and decodes the
+// response. A nil body sends no payload; a nil out discards the response.
+func doJSON(opts *options, method, path string, body, out any) error {
 	base := strings.TrimRight(opts.server, "/")
 	if base == "" {
 		return fmt.Errorf("server URL must not be empty")
 	}
 
-	req, err := http.NewRequest(http.MethodGet, base+path, nil)
+	payload, err := marshalBody(body)
+	if err != nil {
+		return fmt.Errorf("encode request: %w", err)
+	}
+
+	var req *http.Request
+	if payload == nil {
+		req, err = http.NewRequest(method, base+path, nil)
+	} else {
+		req, err = http.NewRequest(method, base+path, bytes.NewReader(payload))
+	}
 	if err != nil {
 		return fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	if opts.apiKey != "" {
 		req.Header.Set("X-API-Key", opts.apiKey)
 	}
@@ -277,7 +327,7 @@ func fetchJSON(opts *options, path string, out any) error {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
 		return fmt.Errorf("read %s: %w", path, err)
 	}
@@ -285,17 +335,20 @@ func fetchJSON(opts *options, path string, out any) error {
 		var apiErr struct {
 			Error string `json:"error"`
 		}
-		if json.Unmarshal(body, &apiErr) == nil && apiErr.Error != "" {
+		if json.Unmarshal(respBody, &apiErr) == nil && apiErr.Error != "" {
 			return fmt.Errorf("%s: %s", resp.Status, apiErr.Error)
 		}
-		message := strings.TrimSpace(string(body))
+		message := strings.TrimSpace(string(respBody))
 		if message == "" {
 			message = http.StatusText(resp.StatusCode)
 		}
 		return fmt.Errorf("%s: %s", resp.Status, message)
 	}
 
-	if err := json.Unmarshal(body, out); err != nil {
+	if out == nil {
+		return nil
+	}
+	if err := json.Unmarshal(respBody, out); err != nil {
 		return fmt.Errorf("decode %s: %w", path, err)
 	}
 	return nil

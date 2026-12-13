@@ -4,6 +4,9 @@
 //	GET  /api/v1/nodes       — registered-node snapshot, X-API-Key protected
 //	GET  /metrics            — Prometheus handler, X-API-Key protected
 //
+// Pooling endpoints (capacity, cross-node memory, cluster tasks) live in
+// pool.go.
+//
 // Response shapes are owned by this package so that future transports (CLI,
 // GraphQL, …) can map registry.NodeInfo into whatever shape they need
 // without dragging JSON tags into the core domain.
@@ -17,6 +20,7 @@ import (
 	"time"
 
 	computev1 "github.com/ParadoxFuzzle/control-plane/gen/compute/v1"
+	"github.com/ParadoxFuzzle/control-plane/internal/pool"
 	"github.com/ParadoxFuzzle/control-plane/internal/registry"
 )
 
@@ -202,16 +206,20 @@ func utilizationSummary(u *computev1.NodeUtilization) *UtilizationSummary {
 // APIServer provides the REST API gateway.
 type APIServer struct {
 	registry *registry.NodeRegistry
+	// pool places work and memory leases on cluster nodes (nil = endpoints off).
+	pool *pool.Pool
 	// apiKey for REST auth (empty = no auth).
 	apiKey string
 	// Whether TLS is enabled for the HTTP server (controls HSTS header).
 	tlsEnabled bool
 }
 
-// NewAPIServer constructs an APIServer bound to a node registry.
-func NewAPIServer(reg *registry.NodeRegistry, apiKey string, tlsEnabled bool) *APIServer {
+// NewAPIServer constructs an APIServer bound to a node registry and pool.
+// A nil pool disables the pooling endpoints and leaves inventory/monitoring on.
+func NewAPIServer(reg *registry.NodeRegistry, p *pool.Pool, apiKey string, tlsEnabled bool) *APIServer {
 	return &APIServer{
 		registry:   reg,
+		pool:       p,
 		apiKey:     apiKey,
 		tlsEnabled: tlsEnabled,
 	}
@@ -275,6 +283,28 @@ func (a *APIServer) NodesHandler(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	_ = json.NewEncoder(w).Encode(out)
+}
+
+// RevokeCredentialResponse is the REST result of invalidating a node credential.
+type RevokeCredentialResponse struct {
+	NodeID  string `json:"node_id"`
+	Revoked bool   `json:"revoked"`
+}
+
+// RevokeNodeCredentialHandler serves POST /api/v1/nodes/{id}/revoke.
+//
+// The node is not restarted or disconnected by hand: its credential is cleared
+// and its heartbeat stream is rejected, which makes the agent reconnect and
+// re-register with a fresh credential within about one heartbeat interval.
+func (a *APIServer) RevokeNodeCredentialHandler(w http.ResponseWriter, r *http.Request) {
+	setSecurityHeaders(w, a.tlsEnabled)
+	nodeID := r.PathValue("id")
+	if _, ok := a.registry.RevokeCredential(nodeID); !ok {
+		writeJSONError(w, http.StatusNotFound, "node not registered: "+nodeID)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(RevokeCredentialResponse{NodeID: nodeID, Revoked: true})
 }
 
 // setSecurityHeaders adds standard HTTP security headers to every response.

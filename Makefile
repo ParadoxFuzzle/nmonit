@@ -100,11 +100,34 @@ cli-test: ## Run CLI tests
 	cd $(PROJECT_ROOT)/cli && go test -race -count=1 ./...
 
 # ============================================================================
+# Go SDK (pooled-memory client library)
+# ============================================================================
+
+.PHONY: sdk
+sdk: ## Build the Go SDK
+	cd $(PROJECT_ROOT)/sdk/go/nmonit && go build ./...
+
+.PHONY: sdk-test
+sdk-test: ## Run Go SDK tests
+	cd $(PROJECT_ROOT)/sdk/go/nmonit && go test -race -count=1 ./...
+
+.PHONY: sdk-lint
+sdk-lint: ## Vet the Go SDK
+	cd $(PROJECT_ROOT)/sdk/go/nmonit && go vet ./...
+
+.PHONY: sdk-example
+sdk-example: ## Build the Go SDK end-to-end example command
+	@echo "$(GREEN)[sdk]$(NC) Building the remote-memory example..."
+	mkdir -p $(PROJECT_ROOT)/bin
+	cd $(PROJECT_ROOT)/sdk/go/examples/remote-memory && go build -o $(PROJECT_ROOT)/bin/nmonit-example .
+	@echo "$(GREEN)[sdk]$(NC) Binary: bin/nmonit-example"
+
+# ============================================================================
 # Testing
 # ============================================================================
 
 .PHONY: test
-test: agent-test control-plane-test cli-test ## Run all tests
+test: agent-test control-plane-test cli-test sdk-test ## Run all tests
 
 .PHONY: check-dead-symbols
 check-dead-symbols: ## Scan the repo for re-referenced removed symbols (catalog: scripts/dead-symbols.json)
@@ -112,7 +135,7 @@ check-dead-symbols: ## Scan the repo for re-referenced removed symbols (catalog:
 	@./scripts/check-dead-symbols.sh
 
 .PHONY: lint
-lint: proto-lint agent-lint control-plane-lint check-dead-symbols ## Run all linters
+lint: proto-lint agent-lint control-plane-lint sdk-lint check-dead-symbols ## Run all linters
 
 # ============================================================================
 # Docker

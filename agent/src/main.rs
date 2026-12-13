@@ -8,13 +8,20 @@
 /// Higher-level concerns (task execution, distributed memory, mDNS
 /// discovery, RDMA transport) are planned for later phases — see
 /// ARCHITECTURE.md and docs/ROADMAP.md.
+use anyhow::Context;
 use clap::Parser;
+use std::sync::Arc;
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
+mod exec;
 mod gpu;
 mod heartbeat;
+mod limits;
+mod node_service;
+mod pool;
 mod resources;
+mod vram;
 
 /// Generated protobuf + gRPC types from the shared .proto definitions.
 #[allow(clippy::all)]
@@ -41,9 +48,40 @@ struct Args {
     #[arg(long, default_value = "info")]
     log_level: String,
 
+    /// TLS certificate (PEM) for the NodeService listener; enables TLS for
+    /// control-plane -> agent calls
+    #[arg(long)]
+    listen_tls_cert: Option<String>,
+
+    /// Private key (PEM) for the NodeService listener
+    #[arg(long)]
+    listen_tls_key: Option<String>,
+
+    /// CA bundle (PEM) for verifying control-plane client certificates
+    /// (enables mTLS on the NodeService listener)
+    #[arg(long)]
+    listen_tls_client_ca: Option<String>,
+
     /// Override GPU detection (useful for testing without GPUs)
     #[arg(long)]
     mock_gpu_count: Option<usize>,
+
+    /// Address this agent's NodeService listens on for control-plane RPCs
+    #[arg(long, default_value = "0.0.0.0:9100")]
+    listen_addr: String,
+
+    /// Address advertised to the control plane (default: this host's LAN IP
+    /// with the --listen-addr port)
+    #[arg(long)]
+    advertise_addr: Option<String>,
+
+    /// Max RAM this node lends to the cluster (e.g. 4G, 512M; 0 = half of RAM)
+    #[arg(long, default_value = "0")]
+    pool_max_ram: String,
+
+    /// Max VRAM this node lends to the cluster (e.g. 2G; 0 = all free VRAM)
+    #[arg(long, default_value = "0")]
+    pool_max_vram: String,
 
     /// Agent token for control plane authentication
     #[arg(long, default_value = "")]
@@ -64,6 +102,14 @@ struct Args {
     /// Expected TLS server name (CN/SAN) for certificate validation
     #[arg(long, default_value = "control-plane")]
     tls_domain: String,
+
+    /// cgroup v2 directory the agent owns for task CPU/RAM limits
+    #[arg(long, default_value = "/sys/fs/cgroup/nmonit")]
+    cgroup_root: String,
+
+    /// Refuse to run tasks whose CPU/RAM limits cannot be enforced
+    #[arg(long)]
+    require_limits: bool,
 
     /// Max reconnection attempts before giving up (0 = unlimited)
     #[arg(long, default_value = "10")]
@@ -98,6 +144,152 @@ fn build_tls_config(args: &Args) -> anyhow::Result<Option<heartbeat::TlsConfig>>
         }
         _ => anyhow::bail!("--tls-ca-cert, --tls-cert and --tls-key must be supplied together"),
     }
+}
+
+/// Parse a byte size such as `512M`, `4G`, or a plain byte count.
+fn parse_size(input: &str) -> anyhow::Result<u64> {
+    let s = input.trim();
+    if s.is_empty() {
+        anyhow::bail!("size must not be empty");
+    }
+    let (digits, multiplier) = match s.chars().last().unwrap().to_ascii_uppercase() {
+        'K' => (&s[..s.len() - 1], 1024u64),
+        'M' => (&s[..s.len() - 1], 1024 * 1024),
+        'G' => (&s[..s.len() - 1], 1024 * 1024 * 1024),
+        'T' => (&s[..s.len() - 1], 1024 * 1024 * 1024 * 1024),
+        _ => (s, 1),
+    };
+    let value: u64 = digits
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid size {input:?}"))?;
+    value
+        .checked_mul(multiplier)
+        .ok_or_else(|| anyhow::anyhow!("size {input:?} overflows u64"))
+}
+
+/// Best-effort LAN IP: the local address the kernel would use to reach the
+/// control plane. Falls back to the hostname, then loopback.
+fn resolve_local_ip(control_plane: &str) -> String {
+    let host_port = control_plane
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or(control_plane);
+    let host = match host_port.rsplit_once(':') {
+        Some((h, _)) => h,
+        None => host_port,
+    };
+
+    if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(host, 9000)) {
+        for addr in addrs {
+            let bind = if addr.is_ipv4() {
+                "0.0.0.0:0"
+            } else {
+                "[::]:0"
+            };
+            if let Ok(sock) = std::net::UdpSocket::bind(bind)
+                && sock.connect(addr).is_ok()
+                && let Ok(local) = sock.local_addr()
+                && !local.ip().is_unspecified()
+            {
+                return local.ip().to_string();
+            }
+        }
+    }
+
+    hostname::get()
+        .ok()
+        .and_then(|h| h.into_string().ok())
+        .unwrap_or_else(|| "127.0.0.1".into())
+}
+
+/// Build the TLS configuration for the NodeService listener.
+///
+/// Supplying a client CA additionally requires the control plane to present a
+/// certificate, i.e. mTLS in both directions.
+fn build_node_tls(args: &Args) -> anyhow::Result<Option<tonic::transport::ServerTlsConfig>> {
+    use tonic::transport::{Certificate, Identity, ServerTlsConfig};
+
+    match (&args.listen_tls_cert, &args.listen_tls_key) {
+        (None, None) => {
+            if args.listen_tls_client_ca.is_some() {
+                anyhow::bail!(
+                    "--listen-tls-client-ca requires --listen-tls-cert and --listen-tls-key"
+                );
+            }
+            Ok(None)
+        }
+        (Some(cert_path), Some(key_path)) => {
+            let cert_pem = std::fs::read(cert_path)
+                .with_context(|| format!("failed to read --listen-tls-cert {cert_path}"))?;
+            let key_pem = std::fs::read(key_path)
+                .with_context(|| format!("failed to read --listen-tls-key {key_path}"))?;
+
+            let mut config = ServerTlsConfig::new().identity(Identity::from_pem(cert_pem, key_pem));
+
+            if let Some(ca_path) = &args.listen_tls_client_ca {
+                let ca_pem = std::fs::read(ca_path)
+                    .with_context(|| format!("failed to read --listen-tls-client-ca {ca_path}"))?;
+                config = config.client_ca_root(Certificate::from_pem(ca_pem));
+                tracing::info!("NodeService mTLS enabled: client certificates required");
+            } else {
+                tracing::info!("NodeService TLS enabled (server authentication only)");
+            }
+            Ok(Some(config))
+        }
+        _ => anyhow::bail!("--listen-tls-cert and --listen-tls-key must be supplied together"),
+    }
+}
+
+/// Bind the NodeService listener and return the address the control plane
+/// should use to reach this node.
+async fn start_node_service(
+    args: &Args,
+    node_id: &str,
+    credentials: Arc<node_service::Credentials>,
+    pool: Arc<pool::ResourcePool>,
+    tasks: Arc<exec::TaskRunner>,
+) -> anyhow::Result<String> {
+    let listen: std::net::SocketAddr = args
+        .listen_addr
+        .parse()
+        .map_err(|e| anyhow::anyhow!("invalid --listen-addr {:?}: {e}", args.listen_addr))?;
+    let listener = tokio::net::TcpListener::bind(listen)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to bind node service on {listen}: {e}"))?;
+    let bound = listener.local_addr()?;
+
+    let advertise = match &args.advertise_addr {
+        Some(addr) => addr.clone(),
+        None => format!("{}:{}", resolve_local_ip(&args.control_plane), bound.port()),
+    };
+
+    let service =
+        node_service::NodeAgent::new(node_id.to_string(), credentials, pool, tasks).into_service();
+
+    let mut builder = tonic::transport::Server::builder();
+    if let Some(tls) = build_node_tls(args)? {
+        builder = builder
+            .tls_config(tls)
+            .context("failed to configure NodeService TLS")?;
+    }
+
+    let addr = bound;
+    tokio::spawn(async move {
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        if let Err(err) = builder
+            .add_service(service)
+            .serve_with_incoming(incoming)
+            .await
+        {
+            tracing::error!(error = %err, addr = %addr, "node service stopped");
+        }
+    });
+
+    tracing::info!(listen = %bound, advertised = %advertise, "node service listening");
+    Ok(advertise)
 }
 
 /// Resolve when the process receives SIGINT or SIGTERM.
@@ -187,6 +379,57 @@ async fn main() -> anyhow::Result<()> {
 
     let tls_config = build_tls_config(&args)?;
 
+    // --- Resource pooling: lend this node's RAM, VRAM and CPU to the cluster ---
+    let ram_limit = if args.pool_max_ram.trim() == "0" {
+        resources
+            .memory
+            .as_ref()
+            .map(|m| m.total_bytes / 2)
+            .unwrap_or(0)
+    } else {
+        parse_size(&args.pool_max_ram)?
+    };
+    let vram_limit = if args.pool_max_vram.trim() == "0" {
+        0
+    } else {
+        parse_size(&args.pool_max_vram)?
+    };
+
+    let pool = Arc::new(pool::ResourcePool::new(ram_limit, vram_limit));
+    if args.require_limits && !limits::cgroup_v2_available() {
+        anyhow::bail!("--require-limits needs cgroup v2, which is not mounted on this host");
+    }
+    if !limits::cgroup_v2_available() {
+        tracing::warn!("cgroup v2 not mounted: task CPU/RAM limits will not be enforced");
+    }
+    let tasks = Arc::new(exec::TaskRunner::new(
+        std::path::PathBuf::from(&args.cgroup_root),
+        args.require_limits,
+    ));
+    // The control plane issues a per-node credential at registration; until then
+    // the shared agent token is what NodeService callers must present.
+    let credentials = Arc::new(node_service::Credentials::new(args.agent_token.clone()));
+
+    if !vram::available() {
+        tracing::info!("no CUDA driver on this node; it can lend RAM and CPU but not VRAM");
+    }
+    let node_address = start_node_service(
+        &args,
+        &node_id,
+        credentials.clone(),
+        pool.clone(),
+        tasks.clone(),
+    )
+    .await?;
+
+    tracing::info!(
+        node_id = %node_id,
+        ram_limit_bytes = ram_limit,
+        vram_limit_bytes = vram_limit,
+        address = %node_address,
+        "resources pooled to cluster"
+    );
+
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
@@ -200,6 +443,7 @@ async fn main() -> anyhow::Result<()> {
                 resources.clone(),
                 agent_token.clone(),
                 tls_config.clone(),
+                node_address.clone(),
             ) => result,
         };
 
@@ -209,6 +453,11 @@ async fn main() -> anyhow::Result<()> {
                 attempt = 0;
                 backoff = Duration::from_secs(args.reconnect_backoff_secs);
 
+                // Registration is where the control plane mints this node's
+                // credential; install it (or clear it on rotation) before any
+                // NodeService call can arrive.
+                credentials.set_node_token(Some(conn.node_token.clone()));
+
                 let heartbeat_interval_ms = conn.heartbeat_interval_ms;
                 let heartbeat_dur = Duration::from_millis(heartbeat_interval_ms.max(1000));
 
@@ -217,9 +466,12 @@ async fn main() -> anyhow::Result<()> {
                 heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut sequence: u64 = 0; // Start at 0 since connect() sends seq=0
 
-                // Consume the first immediate tick so we don't double-fire
-                // right after the initial heartbeat sent in connect().
-                heartbeat_tick.tick().await;
+                // The interval's first tick is immediate, and it is left in
+                // place on purpose: the heartbeat sent from connect() carries
+                // no utilization, so this one reports real capacity as soon as
+                // the stream is open. Without it the control plane would see a
+                // freshly (re-)registered node as having nothing free until the
+                // next interval, and would refuse to place work on it.
 
                 tracing::info!(
                     node_id = %node_id,
@@ -241,9 +493,12 @@ async fn main() -> anyhow::Result<()> {
                                 });
                             // Bound the send so a wedged stream cannot block
                             // shutdown or instruction handling indefinitely.
+                            // Report live task state so the control plane sees
+                            // work running on this node without polling it.
+                            let task_status = tasks.snapshot(&node_id).await;
                             match tokio::time::timeout(
                                 heartbeat_dur,
-                                conn.send_heartbeat(sequence, util),
+                                conn.send_heartbeat(sequence, util, task_status),
                             )
                             .await
                             {

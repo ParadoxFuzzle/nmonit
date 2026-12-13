@@ -9,6 +9,8 @@ control-plane/control-plane
 *.test
 *.out
 *.prof
+# SDK example binaries built in place
+sdk/go/examples/remote-memory/remote-memory
 
 # ===== IDE / Editor =====
 .vscode/

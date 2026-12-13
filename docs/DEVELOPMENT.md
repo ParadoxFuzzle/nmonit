@@ -19,6 +19,28 @@ make cli             # Go CLI only
 
 Generated Go protobuf code is checked in under `control-plane/gen/`; the Rust build generates its own bindings through `agent/build.rs`. Run `make proto` after changing a `.proto` file.
 
+Without `buf`, the same Go stubs can be regenerated with `protoc` and the
+`protoc-gen-go` / `protoc-gen-go-grpc` plugins:
+
+```bash
+cd control-plane
+protoc -I ../proto \
+  --go_out=. --go_opt=module=github.com/ParadoxFuzzle/control-plane \
+  --go-grpc_out=. --go-grpc_opt=module=github.com/ParadoxFuzzle/control-plane \
+  ../proto/compute/v1/*.proto
+```
+
+### Building the agent for another machine
+
+A cross-built binary is linked against the build host's glibc, which is often
+newer than the node's. If the agent fails with `version 'GLIBC_2.39' not found`,
+build it on the node itself (Rust 1.95+, `gcc`):
+
+```bash
+rsync -a Cargo.toml Cargo.lock agent proto <node>:~/nmonit-build/
+ssh <node> 'cd ~/nmonit-build && ~/.cargo/bin/cargo build --release -p compute-agent'
+```
+
 ## Test and lint
 
 ```bash
@@ -40,7 +62,14 @@ cargo test -p compute-agent
 ./bin/control-plane --bootstrap --api-key dev-key --agent-token dev-agent-token
 ./target/release/compute-agent --control-plane http://localhost:9000 --agent-token dev-agent-token
 ./bin/compute --server http://localhost:8080 --api-key dev-key status
+./bin/compute --server http://localhost:8080 --api-key dev-key pool
 ```
+
+With the defaults the agent also listens on `0.0.0.0:9100` and advertises its
+LAN address, so the control plane can run tasks on it and reserve its RAM/VRAM.
+Use `--listen-addr`, `--advertise-addr`, `--pool-max-ram` and `--pool-max-vram`
+to change that. `scripts/start-cluster.sh` starts a control plane on the host
+plus an agent on a remote node over SSH.
 
 ## Development Compose stack
 

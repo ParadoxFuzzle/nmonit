@@ -16,7 +16,9 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"flag"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -27,6 +29,7 @@ import (
 	computev1 "github.com/ParadoxFuzzle/control-plane/gen/compute/v1"
 	"github.com/ParadoxFuzzle/control-plane/internal/agent"
 	"github.com/ParadoxFuzzle/control-plane/internal/metrics"
+	"github.com/ParadoxFuzzle/control-plane/internal/pool"
 	"github.com/ParadoxFuzzle/control-plane/internal/registry"
 	"github.com/ParadoxFuzzle/control-plane/internal/restapi"
 	"github.com/ParadoxFuzzle/control-plane/internal/tlsreload"
@@ -37,6 +40,28 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
 )
+
+// loadNodeTLS reads the node-direction TLS material from disk.
+func loadNodeTLS(caPath, certPath, keyPath, serverName string) (*pool.TLSOptions, error) {
+	caPEM, err := os.ReadFile(caPath)
+	if err != nil {
+		return nil, fmt.Errorf("read --node-ca-cert: %w", err)
+	}
+	opts := &pool.TLSOptions{CACertPEM: caPEM, ServerName: serverName}
+
+	if certPath != "" || keyPath != "" {
+		if certPath == "" || keyPath == "" {
+			return nil, errors.New("--node-client-cert and --node-client-key must be supplied together")
+		}
+		if opts.ClientCertPEM, err = os.ReadFile(certPath); err != nil {
+			return nil, fmt.Errorf("read --node-client-cert: %w", err)
+		}
+		if opts.ClientKeyPEM, err = os.ReadFile(keyPath); err != nil {
+			return nil, fmt.Errorf("read --node-client-key: %w", err)
+		}
+	}
+	return opts, nil
+}
 
 func main() {
 	var (
@@ -52,6 +77,15 @@ func main() {
 		tlsCACert         = flag.String("tls-ca-cert", "", "Path to CA certificate for mTLS (PEM). If set, requires client certs.")
 		requireTLS        = flag.Bool("require-tls", false, "Refuse startup unless TLS is configured (production safety)")
 		tlsReloadInterval = flag.Duration("tls-reload-interval", 60*time.Second, "Interval for polling TLS cert files for changes (0 = disable hot-reload)")
+
+		// TLS for the control-plane -> agent (NodeService) direction.
+		nodeCACert        = flag.String("node-ca-cert", "", "CA bundle (PEM) that signed node certificates; enables TLS to agents' NodeService")
+		nodeClientCert    = flag.String("node-client-cert", "", "Client certificate (PEM) for mTLS to agents (requires --node-ca-cert)")
+		nodeClientKey     = flag.String("node-client-key", "", "Client private key (PEM) for mTLS to agents (requires --node-ca-cert)")
+		nodeTLSServerName = flag.String("node-tls-server-name", "", "Override the TLS server name used for every node (default: each node's address host)")
+
+		// Lifetime of the per-node credentials agents present on NodeService.
+		nodeTokenTTL = flag.Duration("node-token-ttl", 24*time.Hour, "Lifetime of a per-node credential (0 = never expires); expired nodes re-register automatically")
 	)
 	flag.Parse()
 
@@ -84,6 +118,28 @@ func main() {
 		Msg("compute-control-plane starting")
 
 	reg := registry.NewNodeRegistry()
+
+	// The pool is what turns the registry into a cluster: it dials each node's
+	// NodeService to run tasks and reserve real RAM/VRAM on that machine.
+	resourcePool := pool.New(reg, *agentToken)
+	defer resourcePool.Close()
+
+	if *nodeCACert != "" {
+		nodeTLS, err := loadNodeTLS(*nodeCACert, *nodeClientCert, *nodeClientKey, *nodeTLSServerName)
+		if err != nil {
+			log.Fatal().Err(err).Msg("failed to configure node TLS")
+		}
+		if err := resourcePool.SetNodeTLS(nodeTLS); err != nil {
+			log.Fatal().Err(err).Msg("failed to configure node TLS")
+		}
+		log.Info().
+			Bool("mtls", *nodeClientCert != "").
+			Msg("TLS enabled for control plane -> agent calls")
+	} else if *nodeClientCert != "" || *nodeClientKey != "" {
+		log.Fatal().Msg("--node-client-cert/--node-client-key require --node-ca-cert")
+	} else {
+		log.Warn().Msg("node TLS not configured — control plane -> agent calls are plaintext")
+	}
 
 	cleanupCtx, cleanupCancel := context.WithCancel(context.Background())
 	defer cleanupCancel()
@@ -162,7 +218,8 @@ func main() {
 	}
 
 	grpcServer := grpc.NewServer(grpcOpts...)
-	agentServer := agent.NewAgentServer(reg, clusterID, leaderAddr, *agentToken)
+	agentServer := agent.NewAgentServer(reg, resourcePool, clusterID, leaderAddr, *agentToken)
+	agentServer.SetNodeTokenTTL(*nodeTokenTTL)
 	computev1.RegisterAgentServiceServer(grpcServer, agentServer)
 
 	go func() {
@@ -172,11 +229,27 @@ func main() {
 		}
 	}()
 
-	api := restapi.NewAPIServer(reg, *apiKey, tlsEnabled)
+	api := restapi.NewAPIServer(reg, resourcePool, *apiKey, tlsEnabled)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", api.HealthHandler)
 	mux.HandleFunc("/api/v1/nodes", api.RequireAPIKey(api.NodesHandler))
+	// Invalidate one node's pooled-resource credential; it re-registers itself.
+	mux.HandleFunc("POST /api/v1/nodes/{id}/revoke", api.RequireAPIKey(api.RevokeNodeCredentialHandler))
 	mux.Handle("/metrics", api.RequireAPIKey(metrics.Handler().ServeHTTP))
+
+	// Pooled capacity and cross-node execution/memory.
+	mux.HandleFunc("GET /api/v1/pool", api.RequireAPIKey(api.PoolHandler))
+	mux.HandleFunc("GET /api/v1/allocations", api.RequireAPIKey(api.AllocationsHandler))
+	mux.HandleFunc("POST /api/v1/allocations/memory", api.RequireAPIKey(api.AllocateMemoryHandler))
+	mux.HandleFunc("POST /api/v1/allocations/gpu", api.RequireAPIKey(api.AllocateVRAMHandler))
+	mux.HandleFunc("DELETE /api/v1/allocations/{id}", api.RequireAPIKey(api.FreeAllocationHandler))
+	mux.HandleFunc("POST /api/v1/allocations/{id}/write", api.RequireAPIKey(api.WriteMemoryHandler))
+	mux.HandleFunc("POST /api/v1/allocations/{id}/read", api.RequireAPIKey(api.ReadMemoryHandler))
+	mux.HandleFunc("GET /api/v1/tasks", api.RequireAPIKey(api.TasksHandler))
+	mux.HandleFunc("POST /api/v1/tasks", api.RequireAPIKey(api.SubmitTaskHandler))
+	mux.HandleFunc("GET /api/v1/tasks/{id}", api.RequireAPIKey(api.TaskStatusHandler))
+	mux.HandleFunc("GET /api/v1/tasks/{id}/output", api.RequireAPIKey(api.TaskOutputHandler))
+	mux.HandleFunc("DELETE /api/v1/tasks/{id}", api.RequireAPIKey(api.CancelTaskHandler))
 
 	httpServer := &http.Server{
 		Addr:              *httpAddr,
@@ -249,6 +322,10 @@ shutdown:
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		log.Warn().Err(err).Msg("HTTP server forced to shutdown")
 	}
+
+	// Closing pooled node connections does not release node-side leases; agents
+	// keep their allocations until freed or the agent exits.
+	resourcePool.Close()
 
 	log.Info().Msg("shutdown complete")
 }

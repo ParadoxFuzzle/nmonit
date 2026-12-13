@@ -15,7 +15,7 @@ import (
 // ============================================================================
 
 func TestRequireAPIKey_NoKeyRequired(t *testing.T) {
-	api := NewAPIServer(registry.NewNodeRegistry(), "", false)
+	api := NewAPIServer(registry.NewNodeRegistry(), nil, "", false)
 	called := false
 	handler := api.RequireAPIKey(func(w http.ResponseWriter, r *http.Request) {
 		called = true
@@ -31,7 +31,7 @@ func TestRequireAPIKey_NoKeyRequired(t *testing.T) {
 }
 
 func TestRequireAPIKey_MissingKey(t *testing.T) {
-	api := NewAPIServer(registry.NewNodeRegistry(), "my-api-key", false)
+	api := NewAPIServer(registry.NewNodeRegistry(), nil, "my-api-key", false)
 	called := false
 	handler := api.RequireAPIKey(func(w http.ResponseWriter, r *http.Request) {
 		called = true
@@ -50,7 +50,7 @@ func TestRequireAPIKey_MissingKey(t *testing.T) {
 }
 
 func TestRequireAPIKey_ValidHeader(t *testing.T) {
-	api := NewAPIServer(registry.NewNodeRegistry(), "my-api-key", false)
+	api := NewAPIServer(registry.NewNodeRegistry(), nil, "my-api-key", false)
 	called := false
 	handler := api.RequireAPIKey(func(w http.ResponseWriter, r *http.Request) {
 		called = true
@@ -67,7 +67,7 @@ func TestRequireAPIKey_ValidHeader(t *testing.T) {
 }
 
 func TestRequireAPIKey_ValidBearerHeader(t *testing.T) {
-	api := NewAPIServer(registry.NewNodeRegistry(), "my-api-key", false)
+	api := NewAPIServer(registry.NewNodeRegistry(), nil, "my-api-key", false)
 	called := false
 	handler := api.RequireAPIKey(func(w http.ResponseWriter, r *http.Request) {
 		called = true
@@ -84,7 +84,7 @@ func TestRequireAPIKey_ValidBearerHeader(t *testing.T) {
 }
 
 func TestRequireAPIKey_ValidQueryParam(t *testing.T) {
-	api := NewAPIServer(registry.NewNodeRegistry(), "my-api-key", false)
+	api := NewAPIServer(registry.NewNodeRegistry(), nil, "my-api-key", false)
 	called := false
 	handler := api.RequireAPIKey(func(w http.ResponseWriter, r *http.Request) {
 		called = true
@@ -100,7 +100,7 @@ func TestRequireAPIKey_ValidQueryParam(t *testing.T) {
 }
 
 func TestRequireAPIKey_InvalidKey(t *testing.T) {
-	api := NewAPIServer(registry.NewNodeRegistry(), "my-api-key", false)
+	api := NewAPIServer(registry.NewNodeRegistry(), nil, "my-api-key", false)
 	called := false
 	handler := api.RequireAPIKey(func(w http.ResponseWriter, r *http.Request) {
 		called = true
@@ -249,7 +249,7 @@ func TestNodesHandler_IncludesUtilization(t *testing.T) {
 		Cpu: &computev1.CpuUtilization{OverallPercent: 33.3},
 	}, nil)
 
-	api := NewAPIServer(reg, "", false)
+	api := NewAPIServer(reg, nil, "", false)
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/nodes", nil)
 	rec := httptest.NewRecorder()
 	api.NodesHandler(rec, req)

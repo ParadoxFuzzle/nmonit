@@ -12,11 +12,27 @@ Type=simple
 # Create /etc/compute-fabric/agent.env with:
 #   CONTROL_PLANE_ADDR=http://<cp-host>:9000
 #   AGENT_TOKEN=<shared-secret>
+#   LISTEN_ADDR=0.0.0.0:9100      # NodeService: how the cluster uses this node
+#   ADVERTISE_ADDR=<node-ip>:9100 # address the control plane dials back
+#   POOL_MAX_RAM=4G               # RAM this node lends (0 = half of installed)
+#   POOL_MAX_VRAM=4G              # VRAM this node lends (0 = all free VRAM)
+#   CGROUP_ROOT=/sys/fs/cgroup/nmonit
+#
+# TLS for the NodeService listener (the port the control plane dials to run
+# tasks and reserve RAM/VRAM) is enabled by appending to ExecStart:
+#   --listen-tls-cert=/etc/compute-fabric/node.crt
+#   --listen-tls-key=/etc/compute-fabric/node.key
+#   --listen-tls-client-ca=/etc/compute-fabric/ca.crt   # mTLS: require a client cert
 EnvironmentFile=-/etc/compute-fabric/agent.env
 ExecStart=/usr/local/bin/compute-agent \
     --control-plane ${CONTROL_PLANE_ADDR:-http://localhost:9000} \
     --log-level ${LOG_LEVEL:-info} \
     --agent-token ${AGENT_TOKEN:-} \
+    --listen-addr ${LISTEN_ADDR:-0.0.0.0:9100} \
+    --advertise-addr ${ADVERTISE_ADDR:-} \
+    --pool-max-ram ${POOL_MAX_RAM:-0} \
+    --pool-max-vram ${POOL_MAX_VRAM:-0} \
+    --cgroup-root ${CGROUP_ROOT:-/sys/fs/cgroup/nmonit} \
     --max-reconnect-attempts ${MAX_RECONNECT_ATTEMPTS:-10} \
     --reconnect-backoff-secs ${RECONNECT_BACKOFF_SECS:-1}
 
@@ -34,6 +50,18 @@ TimeoutStopSec=15
 KillMode=mixed
 KillSignal=SIGTERM
 SendSIGKILL=yes
+
+# ---- Task limits (cgroups) ----
+# The agent puts every task in its own cgroup so the CPU and RAM it was
+# scheduled with are actually enforced (cpu.max, memory.max, memory.swap.max).
+# That requires the agent's cgroup subtree to be delegated to it, which is what
+# Delegate=yes does: systemd hands the unit's cgroup to the agent, which then
+# manages /sys/fs/cgroup/nmonit beneath it.
+#
+# Add --require-limits to ExecStart to refuse tasks whose limits cannot be
+# enforced. Without it, such tasks run unthrottled and the task status reports
+# limits_enforced=false.
+Delegate=yes
 
 # ---- User / Privileges ----
 # Create the user: useradd -r -s /usr/sbin/nologin -d /var/lib/compute-agent compute-agent
@@ -77,6 +105,11 @@ SystemCallErrorNumber=EPERM
 # PrivateIPC=no        — RDMA requires shared memory / IPC
 # RemoveIPC=no         — don't remove shared memory segments on exit
 
+# ---- Network ----
+# The agent listens on LISTEN_ADDR so the control plane can run tasks on this
+# node and reserve its RAM/VRAM. Reachable agents are pooling targets; agents
+# behind a closed port stay monitor-only.
+
 # ---- Device Access ----
 # Essential devices required by all processes
 DeviceAllow=/dev/null rw
@@ -102,11 +135,14 @@ LimitNOFILE=65536
 LimitMEMLOCK=infinity
 LimitRTPRIO=99
 TasksMax=4096
-MemoryHigh=1G
-MemoryMax=2G
+# This agent lends RAM to the cluster, so its own cgroup must be allowed to
+# grow beyond the pooled budget. Size MemoryMax above POOL_MAX_RAM plus the
+# agent's own footprint, or leave it unlimited.
+MemoryHigh=infinity
+MemoryMax=infinity
 
-# LimitMEMLOCK=infinity — required for RDMA memory registration
-# MemoryHigh/MemoryMax  — adjust upward for GPU workloads
+# LimitMEMLOCK=infinity — required for RDMA memory registration and mlock
+# MemoryHigh/MemoryMax  — must exceed POOL_MAX_RAM + agent overhead
 
 # ---- Scheduling ----
 CPUSchedulingPolicy=other

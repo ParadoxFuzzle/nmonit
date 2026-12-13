@@ -32,6 +32,40 @@ type NodeInfo struct {
 	LastBeat     time.Time
 	Tasks        map[string]*computev1.TaskStatus
 	ConnectionID uint64 // Monotonic counter; heartbeat stream validates against this
+	// NodeToken is the per-node credential issued at registration. It is used
+	// to authenticate NodeService calls to this agent and never appears in
+	// NodeSummary, so REST consumers cannot read it.
+	NodeToken string
+	// TokenExpires is when NodeToken stops being valid; the zero value means it
+	// does not expire. An expired credential is never presented, and the node is
+	// asked to re-register, which mints a fresh one without restarting it.
+	TokenExpires time.Time
+	// TokenRevoked marks a credential an operator invalidated through
+	// RevokeCredential. A revoked credential is cleared and never presented.
+	TokenRevoked bool
+}
+
+// NodeCredential is a node's pooled-resource credential together with its
+// lifecycle state. It is returned by Credential and is never serialised, so the
+// secret cannot leak through REST responses or logs.
+type NodeCredential struct {
+	// Token is the credential the agent expects; empty means none was issued.
+	Token string
+	// ExpiresAt is when the token stops being valid (zero = never).
+	ExpiresAt time.Time
+	// Revoked marks an operator-invalidated credential.
+	Revoked bool
+}
+
+// Expired reports whether the credential is past its expiry at now.
+func (c NodeCredential) Expired(now time.Time) bool {
+	return !c.ExpiresAt.IsZero() && !now.Before(c.ExpiresAt)
+}
+
+// Usable reports whether the credential may still authenticate NodeService
+// calls: it is neither revoked nor expired.
+func (c NodeCredential) Usable(now time.Time) bool {
+	return !c.Revoked && !c.Expired(now)
 }
 
 // NodeSummary is the read-only, transport-friendly view of a registered node
@@ -65,8 +99,24 @@ func NewNodeRegistry() *NodeRegistry {
 	}
 }
 
-// Register adds or replaces a node, bumping its ConnectionID on re-registration
-// so old heartbeat streams don't accidentally remove a reconnected node.
+// Register adds or replaces a node without a credential. It is used by callers
+// that do not pool node resources (and by tests); the control plane's Register
+// handler uses RegisterWithToken so every real node gets its own credential.
+func (r *NodeRegistry) Register(nodeID string, addr string, res *computev1.NodeResources) {
+	r.RegisterWithToken(nodeID, addr, res, "")
+}
+
+// RegisterWithToken adds or replaces a node with a credential that never
+// expires. It is the form used by tests and by callers that only need a token.
+func (r *NodeRegistry) RegisterWithToken(nodeID string, addr string, res *computev1.NodeResources, nodeToken string) {
+	r.RegisterWithCredential(nodeID, addr, res, NodeCredential{Token: nodeToken})
+}
+
+// RegisterWithCredential adds or replaces a node, bumping its ConnectionID on
+// re-registration so old heartbeat streams don't accidentally remove a
+// reconnected node. Re-registration replaces the stored credential — including
+// its expiry and revocation state — which invalidates the previous credential
+// and is how a node recovers from revocation.
 //
 // Panics if res is nil. Every registered node must carry NodeResources because
 // GetAll returns deep-cloned copies (via proto.CloneOf) and surfaces them to
@@ -74,7 +124,7 @@ func NewNodeRegistry() *NodeRegistry {
 // request at the input boundary with a clean stack trace; the alternative —
 // letting nil reach GetAll — manifests only as a much deeper runtime panic
 // when proto.CloneOf blows up on a nil receiver.
-func (r *NodeRegistry) Register(nodeID string, addr string, res *computev1.NodeResources) {
+func (r *NodeRegistry) RegisterWithCredential(nodeID string, addr string, res *computev1.NodeResources, cred NodeCredential) {
 	if res == nil {
 		panic(fmt.Sprintf("NodeRegistry.Register: nil NodeResources for node_id=%q", nodeID))
 	}
@@ -91,6 +141,8 @@ func (r *NodeRegistry) Register(nodeID string, addr string, res *computev1.NodeR
 		LastBeat:     time.Now(),
 		Tasks:        make(map[string]*computev1.TaskStatus),
 		ConnectionID: connID,
+		NodeToken:    cred.Token,
+		TokenExpires: cred.ExpiresAt,
 	}
 	metrics.RegistrationsTotal.Inc()
 	metrics.RegisteredNodes.Set(float64(len(r.nodes)))
@@ -187,6 +239,77 @@ func (r *NodeRegistry) RemoveIfConnectionMatches(nodeID string, connID uint64) {
 		metrics.RegisteredNodes.Set(float64(len(r.nodes)))
 		metrics.TasksRunning.Set(float64(r.totalTasksLocked()))
 	}
+}
+
+// NodeToken returns the per-node credential for a node, or "" when the node is
+// unknown or its credential is revoked or expired. The boolean is false only
+// when the node is not registered. Callers that need to tell those cases apart
+// use Credential.
+func (r *NodeRegistry) NodeToken(nodeID string) (string, bool) {
+	cred, ok := r.Credential(nodeID)
+	if !ok {
+		return "", false
+	}
+	if !cred.Usable(time.Now()) {
+		return "", true
+	}
+	return cred.Token, true
+}
+
+// Credential returns a node's credential and its lifecycle state. The boolean is
+// false when the node is not registered.
+func (r *NodeRegistry) Credential(nodeID string) (NodeCredential, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	n, ok := r.nodes[nodeID]
+	if !ok {
+		return NodeCredential{}, false
+	}
+	return NodeCredential{
+		Token:     n.NodeToken,
+		ExpiresAt: n.TokenExpires,
+		Revoked:   n.TokenRevoked,
+	}, true
+}
+
+// RevokeCredential invalidates a node's credential without touching the agent.
+//
+// The credential is cleared and marked revoked, so the control plane stops
+// presenting it, and the node's ConnectionID is bumped, which makes its live
+// heartbeat stream fail its next update. The agent answers that by reconnecting
+// and re-registering; registration installs a fresh credential, so the node is
+// usable again within one heartbeat interval and never restarts.
+//
+// The node itself stays registered: its inventory is still worth showing while
+// it re-registers. Returns the credential state after revocation, or false when
+// the node is not registered.
+func (r *NodeRegistry) RevokeCredential(nodeID string) (NodeCredential, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n, ok := r.nodes[nodeID]
+	if !ok {
+		return NodeCredential{}, false
+	}
+	n.NodeToken = ""
+	n.TokenExpires = time.Time{}
+	n.TokenRevoked = true
+	n.ConnectionID++
+	return NodeCredential{Revoked: true}, true
+}
+
+// StaleStream detaches the node's current heartbeat stream by bumping its
+// ConnectionID. The stream's deferred cleanup then leaves the node registered,
+// and the agent reconnects to open a fresh one. Used when a credential has
+// expired and the node must re-register to receive a new one.
+func (r *NodeRegistry) StaleStream(nodeID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n, ok := r.nodes[nodeID]
+	if !ok {
+		return false
+	}
+	n.ConnectionID++
+	return true
 }
 
 // ConnectionID returns the current connection ID for a node, or 0 if not found.

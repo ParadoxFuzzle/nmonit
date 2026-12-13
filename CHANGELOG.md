@@ -4,6 +4,40 @@ All notable changes to the NMonit project.
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- **Resource pooling — the agent now lends its hardware instead of only reporting it.** New `NodeService` (`proto/compute/v1/node.proto`) is served by every agent on `--listen-addr` and advertised to the control plane in `RegisterRequest.address`.
+- **Real RAM allocation** — `AllocateMemory` maps anonymous pages and faults them in, so the memory exists before the allocation is acknowledged. `ReadMemory`/`WriteMemory` move bytes into and out of another machine's RAM over gRPC.
+- **Real VRAM allocation** — `AllocateGPUMemory` loads `libcuda.so` at runtime and allocates device memory through the driver API (`cuMemAlloc_v2`, `cuMemcpyHtoD_v2`, …). No build-time CUDA dependency; nodes without a driver report that VRAM pooling is unavailable.
+- **Remote task execution** — `ExecuteTask` runs a command on a scheduled node, captures stdout/stderr (1 MiB per stream), records exit codes, and kills the process on `CancelTask`. Reserved GPUs are exposed through `CUDA_VISIBLE_DEVICES`.
+- **Scheduler and capacity accounting** — `control-plane/internal/pool` places work and allocations by free CPU/RAM/VRAM, skips nodes that advertise no `NodeService` address, and falls through to the next node when an agent refuses an allocation.
+- **REST API** — `GET /api/v1/pool`, `POST /api/v1/allocations/memory`, `POST /api/v1/allocations/gpu`, `DELETE /api/v1/allocations/{id}`, `POST /api/v1/allocations/{id}/read|write`, `POST /api/v1/tasks`, `GET /api/v1/tasks`, `GET /api/v1/tasks/{id}`, `GET /api/v1/tasks/{id}/output`, `DELETE /api/v1/tasks/{id}`.
+- **CLI** — `pool`, `alloc`, `gpu-alloc`, `free`, `write`, `read`, `run`, `tasks`, `task`, `logs`, `cancel`. `compute run` propagates the remote process's exit code.
+- **Agent flags** — `--listen-addr`, `--advertise-addr`, `--pool-max-ram`, `--pool-max-vram`.
+- **Go SDK** (`sdk/go/nmonit`) — apps use pooled RAM through a normal `io` API instead of the CLI: `New(Config)` → `AllocateRAM`/`AllocateVRAM`/`Attach` → a `Segment` that implements `io.Reader`, `io.Writer`, `io.ReaderAt`, `io.WriterAt`, `io.Seeker` and `io.Closer`. Writes are chunked (default 8 MiB, configurable), reads are range-limited, and the API's error codes map to sentinel errors (`ErrNoCapacity`, `ErrUnknownAllocation`, `ErrOutOfRange`, `ErrClosed`).
+- **TLS and per-node credentials for `NodeService`** — agents serve the node port over TLS with `--listen-tls-cert`/`--listen-tls-key`, and require a client certificate with `--listen-tls-client-ca` (mTLS). The control plane dials with `--node-ca-cert` (`--node-client-cert`/`--node-client-key` for mTLS, `--node-tls-server-name` to override the name checked). Plaintext clients get a TLS alert instead of a response.
+- **Per-node credentials** — `Register` returns a 256-bit `node_token` per node, stored in the registry and re-issued on re-registration; `NodeService` calls carry it as a bearer token, so one node's credential does not open the cluster. The shared `--agent-token` remains the fallback for nodes without one.
+- **Credential expiry and revocation** — per-node credentials now carry a lifetime (`--node-token-ttl`, default 24 h, `0` = never) and one node's credential can be invalidated with `POST /api/v1/nodes/{id}/revoke` or `compute revoke <node-id>`. Both stop the control plane from presenting the credential and end that node's heartbeat stream; the agent reconnects, re-registers and installs a fresh credential in place, so the node is pooled again within about one heartbeat interval and never restarts. `RegisterResponse.node_token_ttl_seconds` tells the agent the lifetime, and calls that target an unusable credential report `401`/`Unauthenticated` instead of retrying without one.
+- **Go SDK end-to-end example** — `sdk/go/examples/remote-memory` is a runnable command that reads cluster capacity, allocates RAM on a node, writes bytes at two offsets, reads and verifies them, and frees the allocation (`--keep` leaves the lease in place). Its `stream` mode copies a file into pooled RAM with `io.Copy` and keeps the allocation, and its `read` mode attaches to that allocation **from another process** by ID and streams it back out, checking the SHA-256. `make sdk-example` builds it.
+- **CPU and RAM enforcement for tasks** — every task that requests CPU or RAM runs in its own cgroup v2 (`agent/src/limits.rs`): `cpu.max`, `memory.max`, and `memory.swap.max = 0`. New flags `--cgroup-root` and `--require-limits` (refuse tasks that cannot be limited). `TaskStatus.limits_enforced` reports whether enforcement actually happened; the systemd unit sets `Delegate=yes` so the agent owns its subtree.
+
+### Fixed
+
+- **Jetson/subject GPUs disappeared from the inventory.** NVML reports `memory.total = [N/A]` on unified-memory devices, which made the agent skip the device entirely. The agent now falls back to the CUDA driver for the VRAM size and keeps the GPU.
+- **Unified-memory VRAM utilization was always 0%.** When NVML has no memory figures, utilization is now derived from CUDA free/total bytes.
+- **Heartbeats now carry live task state**, so the control plane sees work running on each node without polling it.
+- **Signal deaths were reported as exit code -1.** A task killed by a signal (including the kernel OOM killer inside its cgroup) now reports `128 + signal`, so an OOM kill shows up as 137 like it does in a shell.
+
+### Changed
+
+- `AgentService.ExecuteTask`, `AllocateMemory`, `AllocateGPUMemory`, `FreeMemory` and `FreeGPUMemory` now dispatch to a node and perform real work; they previously acknowledged without doing anything. `GetTaskStatus`, `TaskOutput`, `CancelTask`, `ReadMemory` and `WriteMemory` were added.
+- Generated Go protobuf stubs now include `node.proto`. `node.proto`'s codegen also required the RPC to be named `GetTaskStatus` (the message `TaskStatus` would otherwise collide).
+- `registry.Register` keeps its three-argument form for credential-less callers; `RegisterWithToken` stores a non-expiring per-node credential, and the new `RegisterWithCredential` also records its expiry and revocation state.
+
+---
+
 ## [0.2.0] — 2026-06-09
 
 ### Security

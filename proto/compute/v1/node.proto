@@ -1,0 +1,51 @@
+syntax = "proto3";
+
+package compute.v1;
+
+option go_package = "github.com/ParadoxFuzzle/control-plane/gen/compute/v1;computev1";
+
+import "compute/v1/agent.proto";
+
+// NodeService is implemented by every agent and called by the control plane.
+//
+// Unlike AgentService (which agents call into the control plane), NodeService
+// is the direction that actually *uses* a node's hardware: the control plane
+// dials the agent's advertised address and asks it to run a command, reserve
+// real RAM, or reserve real VRAM on that machine. Every RPC here performs the
+// requested operation; none of them are acknowledgements.
+service NodeService {
+  // Run a command on this node and track it until it exits.
+  rpc ExecuteTask(TaskSpec) returns (TaskAck);
+
+  // Live state of a task previously started on this node.
+  rpc GetTaskStatus(TaskStatusRequest) returns (TaskStatus);
+
+  // Captured stdout/stderr of a task started on this node.
+  rpc TaskOutput(TaskOutputRequest) returns (TaskOutputResponse);
+
+  // Kill a running task.
+  rpc CancelTask(CancelTaskRequest) returns (TaskAck);
+
+  // Reserve real, page-backed RAM on this node.
+  rpc AllocateMemory(MemoryAllocRequest) returns (MemoryAllocResponse);
+
+  // Reserve real VRAM on one of this node's GPUs.
+  rpc AllocateGPUMemory(GPUMemoryAllocRequest) returns (GPUMemoryAllocResponse);
+
+  // Copy bytes into a RAM or VRAM allocation held by this node.
+  rpc WriteMemory(WriteMemoryRequest) returns (WriteMemoryResponse);
+
+  // Copy bytes out of a RAM or VRAM allocation held by this node.
+  rpc ReadMemory(ReadMemoryRequest) returns (ReadMemoryResponse);
+
+  // Release a RAM allocation and give the pages back to the OS.
+  rpc FreeMemory(FreeMemoryRequest) returns (FreeMemoryResponse);
+
+  // Release a VRAM allocation back to the GPU.
+  rpc FreeGPUMemory(FreeGPUMemoryRequest) returns (FreeGPUMemoryResponse);
+}
+
+// The request/response messages used by NodeService (TaskStatusRequest,
+// TaskOutputRequest/Response, CancelTaskRequest, ReadMemory* and WriteMemory*)
+// live in agent.proto: AgentService exposes the same cluster-facing operations
+// by proxying them to a node, so both services share one set of messages.

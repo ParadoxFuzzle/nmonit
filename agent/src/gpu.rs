@@ -75,19 +75,31 @@ fn discover_nvidia_gpus() -> Vec<GpuResources> {
         let name = device
             .name()
             .unwrap_or_else(|_| "Unknown NVIDIA GPU".into());
-        let mem_info = match device.memory_info() {
-            Ok(m) => m,
-            Err(e) => {
-                tracing::warn!("failed to query GPU {i} memory: {e}");
-                continue;
-            }
+        // NVML cannot report VRAM on unified-memory devices (a Jetson Orin
+        // answers "N/A"), so fall back to the CUDA driver for the size. The
+        // device is kept either way: dropping it would hide the whole GPU from
+        // the cluster, which is what used to happen on Jetson nodes.
+        let vram_bytes = match device.memory_info() {
+            Ok(m) => m.total,
+            Err(e) => match crate::vram::memory_info(i as i32) {
+                Ok((_, total)) => {
+                    tracing::debug!(
+                        "NVML has no memory size for GPU {i} ({e}); CUDA reports {total} bytes"
+                    );
+                    total
+                }
+                Err(_) => {
+                    tracing::warn!("GPU {i} has no reportable VRAM size; advertising 0 bytes");
+                    0
+                }
+            },
         };
 
         gpus.push(GpuResources {
             index: i as i32,
             vendor: "nvidia".into(),
             model: name,
-            vram_bytes: mem_info.total,
+            vram_bytes,
             ..Default::default()
         });
     }
@@ -131,14 +143,25 @@ pub fn collect_gpu_utilization() -> Vec<GpuUtilization> {
 
         // Use as_ref() to avoid moving utilization for the second field access.
         let gpu_pct = utilization.as_ref().map(|u| u.gpu as f64).unwrap_or(0.0);
-        let mem_pct = utilization.as_ref().map(|u| u.memory as f64).unwrap_or(0.0);
+        let mut mem_pct = utilization.as_ref().map(|u| u.memory as f64).unwrap_or(0.0);
+
+        // Unified-memory GPUs have no NVML VRAM figures; ask the driver.
+        let (vram_used, vram_total) = match mem_info {
+            Some(m) => (m.used, m.total),
+            None => crate::vram::memory_info(i as i32)
+                .map(|(free, total)| (total.saturating_sub(free), total))
+                .unwrap_or((0, 0)),
+        };
+        if mem_pct == 0.0 && vram_total > 0 && vram_used > 0 {
+            mem_pct = (vram_used as f64 / vram_total as f64) * 100.0;
+        }
 
         gpus.push(GpuUtilization {
             index: i as i32,
             gpu_percent: gpu_pct,
             memory_percent: mem_pct,
-            vram_used_bytes: mem_info.as_ref().map(|m| m.used).unwrap_or(0),
-            vram_total_bytes: mem_info.as_ref().map(|m| m.total).unwrap_or(0),
+            vram_used_bytes: vram_used,
+            vram_total_bytes: vram_total,
             temperature_celsius: temperature.map(|t| t as i32).unwrap_or(0),
             power_draw_watts: (power.unwrap_or(0) / 1000) as i64,
             power_limit_watts: (power_limit.unwrap_or(0) / 1000) as i64,

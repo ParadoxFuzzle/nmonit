@@ -10,9 +10,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let compute_dir = format!("{}/compute/v1", proto_dir);
 
     // Compile all proto files used by the agent.
-    // resource.proto (no imports) → agent.proto → job.proto → memory.proto
+    // resource.proto (no imports) → agent.proto → node.proto → job.proto
     tonic_prost_build::configure()
-        .build_server(false) // Agent is a gRPC client to the control plane
+        // The agent is a client of AgentService and the server for NodeService:
+        // the control plane dials the agent to use its CPU, RAM and VRAM.
+        .build_server(true)
         .build_client(true)
         .compile_protos(
             &[
@@ -20,6 +22,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &format!("{}/resource.proto", compute_dir),
                 // Agent service — imports resource.proto
                 &format!("{}/agent.proto", compute_dir),
+                // Node service (agent-side server) — imports agent + resource
+                &format!("{}/node.proto", compute_dir),
                 // Job service — imports resource.proto + agent.proto
                 &format!("{}/job.proto", compute_dir),
                 // Memory service — imports agent.proto

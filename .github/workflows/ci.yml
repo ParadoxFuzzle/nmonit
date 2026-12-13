@@ -51,6 +51,28 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+  go-sdk:
+    name: Go SDK
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: sdk/go/nmonit
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: sdk/go/nmonit/go.mod
+      - name: Race tests
+        run: go test -race -count=1 ./...
+      - name: Build
+        run: go build ./...
+      - name: Vet
+        run: go vet ./...
+      - name: End-to-end example builds
+        working-directory: sdk/go/examples/remote-memory
+        run: go build ./... && go vet ./...
+
   rust-agent:
     name: Rust agent
     runs-on: ubuntu-latest

@@ -1,18 +1,24 @@
 // Package agent implements the gRPC AgentService server side of the control plane.
 //
-// AgentServer accepts Register/Heartbeat/ExecuteTask/AllocateMemory/etc. from
-// compute nodes and writes their state into an injected *registry.NodeRegistry.
+// AgentServer accepts Register/Heartbeat from compute nodes and writes their
+// state into an injected *registry.NodeRegistry. Its task and memory RPCs are
+// cluster-facing entry points: they are scheduled onto a node and executed
+// there through that node's NodeService by the injected *pool.Pool. They are
+// not acknowledgements — an accepted task is running somewhere in the cluster.
 //
 // Auth and per-field validation are factored out into small helpers
 // (checkAuth, AuthUnaryInterceptorFor, validateBearerToken, validateAll) so
-// the seven RPC handlers stay focused on what to do once input has been
-// validated. Streaming RPCs call checkAuth inline because gRPC stream
-// interceptors wrap the stream object, not the open call.
+// the RPC handlers stay focused on what to do once input has been validated.
+// Streaming RPCs call checkAuth inline because gRPC stream interceptors wrap
+// the stream object, not the open call.
 package agent
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
+	"encoding/hex"
+	"errors"
 	"io"
 	"path/filepath"
 	"runtime"
@@ -20,6 +26,7 @@ import (
 	"time"
 
 	computev1 "github.com/ParadoxFuzzle/control-plane/gen/compute/v1"
+	"github.com/ParadoxFuzzle/control-plane/internal/pool"
 	"github.com/ParadoxFuzzle/control-plane/internal/registry"
 	"github.com/ParadoxFuzzle/control-plane/internal/validator"
 	"github.com/rs/zerolog/log"
@@ -34,21 +41,64 @@ import (
 type AgentServer struct {
 	computev1.UnimplementedAgentServiceServer
 	registry   *registry.NodeRegistry
+	pool       *pool.Pool
 	clusterID  string
 	leaderAddr string
 
 	// Shared secret for agent authentication (empty = no auth).
 	agentToken string
+
+	// nodeTokenTTL is how long a per-node credential stays valid. Zero (the
+	// default) means credentials do not expire.
+	nodeTokenTTL time.Duration
 }
 
-// NewAgentServer constructs an AgentServer wired to the given registry.
-func NewAgentServer(reg *registry.NodeRegistry, clusterID, leaderAddr, agentToken string) *AgentServer {
+// NewAgentServer constructs an AgentServer wired to the given registry and
+// resource pool. Passing a nil pool disables the execution and allocation RPCs.
+func NewAgentServer(reg *registry.NodeRegistry, p *pool.Pool, clusterID, leaderAddr, agentToken string) *AgentServer {
 	return &AgentServer{
 		registry:   reg,
+		pool:       p,
 		clusterID:  clusterID,
 		leaderAddr: leaderAddr,
 		agentToken: agentToken,
 	}
+}
+
+// SetNodeTokenTTL sets how long per-node credentials stay valid. Zero, the
+// default, keeps them valid until the node re-registers. An expired credential
+// is not presented to the node: the node is asked to re-register, which issues
+// a fresh one without restarting the agent.
+func (s *AgentServer) SetNodeTokenTTL(ttl time.Duration) {
+	s.nodeTokenTTL = ttl
+}
+
+// poolError maps pool errors onto gRPC status codes so clients can react to a
+// capacity shortfall instead of a generic internal error.
+func poolError(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, pool.ErrNoCapacity):
+		return status.Error(codes.ResourceExhausted, err.Error())
+	case errors.Is(err, pool.ErrUnknownAllocation), errors.Is(err, pool.ErrUnknownTask):
+		return status.Error(codes.NotFound, err.Error())
+	case errors.Is(err, pool.ErrNodeNotFound):
+		return status.Error(codes.FailedPrecondition, err.Error())
+	case errors.Is(err, pool.ErrCredentialRevoked), errors.Is(err, pool.ErrCredentialExpired):
+		// The node has to re-register before its resources can be pooled again.
+		return status.Error(codes.Unauthenticated, err.Error())
+	default:
+		return status.Error(codes.Internal, err.Error())
+	}
+}
+
+// poolUnavailable is the shared error for RPCs that need a live resource pool.
+func (s *AgentServer) poolUnavailable() error {
+	if s.pool == nil {
+		return status.Error(codes.FailedPrecondition, "resource pool is not configured on this control plane")
+	}
+	return nil
 }
 
 // checkAuth applies AgentServer's bearer-token policy to a unary context.
@@ -229,14 +279,77 @@ func (s *AgentServer) Register(ctx context.Context, req *computev1.RegisterReque
 		Str("version", req.AgentVersion).
 		Msg("node registering")
 
-	s.registry.Register(req.NodeId, req.Address, req.Resources)
+	if req.Address == "" {
+		// Without an address the control plane cannot reach this node to pool
+		// its CPU/RAM/VRAM, so the node is monitor-only.
+		log.Warn().
+			Str("node_id", req.NodeId).
+			Msg("node registered without a node-service address; its resources cannot be pooled")
+	}
+
+	// Mint the credential this node will present when the control plane uses
+	// its CPU/RAM/VRAM, and give it the configured lifetime. Re-registration
+	// rotates it, which is also how a revoked or expired credential is renewed.
+	nodeToken, err := newNodeToken()
+	if err != nil {
+		return nil, status.Error(codes.Internal, "failed to issue a node credential")
+	}
+	cred := registry.NodeCredential{Token: nodeToken}
+	if s.nodeTokenTTL > 0 {
+		cred.ExpiresAt = time.Now().Add(s.nodeTokenTTL)
+	}
+	log.Debug().
+		Str("node_id", req.NodeId).
+		Int64("ttl_seconds", int64(s.nodeTokenTTL/time.Second)).
+		Msg("node credential issued")
+
+	s.registry.RegisterWithCredential(req.NodeId, req.Address, req.Resources, cred)
 
 	return &computev1.RegisterResponse{
 		Accepted:            true,
 		ClusterId:           s.clusterID,
 		ControlPlaneLeader:  s.leaderAddr,
 		HeartbeatIntervalMs: 5000,
+		NodeToken:           nodeToken,
+		NodeTokenTtlSeconds: int64(s.nodeTokenTTL / time.Second),
 	}, nil
+}
+
+// newNodeToken mints a per-node credential. 256 bits of CSPRNG output is enough
+// that a leaked token cannot be guessed, and it is scoped to a single node.
+func newNodeToken() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+// rejectUnusableCredential ends a heartbeat stream whose node credential has
+// been revoked or has expired.
+//
+// Ending the stream is what renews a credential without restarting the agent:
+// the agent reconnects, and reconnecting calls Register again, which mints and
+// installs a fresh credential in place. The stream is detached from the node
+// first (bumping its connection ID) so the handler's deferred cleanup does not
+// unregister a node that is about to come back.
+func (s *AgentServer) rejectUnusableCredential(nodeID string) error {
+	cred, ok := s.registry.Credential(nodeID)
+	if !ok {
+		return nil
+	}
+	switch {
+	case cred.Revoked:
+		s.registry.StaleStream(nodeID)
+		return status.Errorf(codes.Unauthenticated,
+			"node %q credential was revoked; re-register to receive a new one", nodeID)
+	case cred.Expired(time.Now()):
+		s.registry.StaleStream(nodeID)
+		return status.Errorf(codes.Unauthenticated,
+			"node %q credential expired; re-register to receive a new one", nodeID)
+	default:
+		return nil
+	}
 }
 
 func (s *AgentServer) Heartbeat(stream computev1.AgentService_HeartbeatServer) error {
@@ -277,6 +390,9 @@ func (s *AgentServer) Heartbeat(stream computev1.AgentService_HeartbeatServer) e
 
 	if !s.registry.UpdateHeartbeat(nodeID, connID, first.Utilization, first.Tasks) {
 		return status.Errorf(codes.NotFound, "node %q was removed while opening heartbeat stream", nodeID)
+	}
+	if err := s.rejectUnusableCredential(nodeID); err != nil {
+		return err
 	}
 
 	done := make(chan struct{})
@@ -334,6 +450,9 @@ func (s *AgentServer) Heartbeat(stream computev1.AgentService_HeartbeatServer) e
 		if !s.registry.UpdateHeartbeat(nodeID, connID, req.Utilization, req.Tasks) {
 			return status.Errorf(codes.NotFound, "node %q is no longer registered; re-register before continuing", nodeID)
 		}
+		if err := s.rejectUnusableCredential(nodeID); err != nil {
+			return err
+		}
 
 		log.Debug().
 			Str("node_id", req.NodeId).
@@ -344,7 +463,6 @@ func (s *AgentServer) Heartbeat(stream computev1.AgentService_HeartbeatServer) e
 
 func (s *AgentServer) ExecuteTask(ctx context.Context, req *computev1.TaskSpec) (*computev1.TaskAck, error) {
 	if err := validateAll(ctx, "ExecuteTask", []validationCheck{
-		newCheck("task_id", func() error { return validator.ValidateTaskID(req.TaskId) }),
 		newCheck("job_id", func() error { return validator.ValidateJobID(req.JobId) }),
 		newCheck("container_image", func() error { return validator.ValidateContainerImage(req.ContainerImage) }),
 		newCheck("command", func() error { return validator.ValidateCommands(req.Command) }),
@@ -353,76 +471,198 @@ func (s *AgentServer) ExecuteTask(ctx context.Context, req *computev1.TaskSpec) 
 	}); err != nil {
 		return nil, err
 	}
-	log.Info().
-		Str("task_id", req.TaskId).
-		Str("image", req.ContainerImage).
-		Msg("task execution requested")
+	if err := s.poolUnavailable(); err != nil {
+		return nil, err
+	}
 
-	// TODO: Implement actual task dispatching to the target agent.
-	// For now, accept the task and log the request.
-	return &computev1.TaskAck{
-		Accepted: true,
-	}, nil
+	spec := pool.TaskSpec{
+		Command:  req.Command,
+		Env:      req.Env,
+		JobID:    req.JobId,
+		Priority: req.Priority,
+	}
+	if r := req.GetRequirements(); r != nil {
+		spec.CPUs = float64(r.GetCpuCores())
+		spec.MemoryBytes = r.GetMemoryBytes()
+		if gpus := r.GetGpus(); len(gpus) > 0 {
+			spec.VRAMBytes = gpus[0].GetVramBytes()
+			if count := gpus[0].GetCount(); count > 1 {
+				spec.VRAMBytes *= uint64(count)
+			}
+		}
+	}
+
+	rec, err := s.pool.SubmitTask(ctx, spec)
+	if err != nil {
+		log.Warn().Err(err).Strs("command", req.Command).Msg("task scheduling failed")
+		return nil, poolError(err)
+	}
+
+	log.Info().
+		Str("task_id", rec.ID).
+		Str("node_id", rec.NodeID).
+		Strs("command", rec.Command).
+		Msg("task dispatched to node")
+
+	return &computev1.TaskAck{Accepted: true}, nil
+}
+
+func (s *AgentServer) GetTaskStatus(ctx context.Context, req *computev1.TaskStatusRequest) (*computev1.TaskStatus, error) {
+	if err := validateAll(ctx, "GetTaskStatus", []validationCheck{
+		newCheck("task_id", func() error { return validator.ValidateTaskID(req.TaskId) }),
+	}); err != nil {
+		return nil, err
+	}
+	if err := s.poolUnavailable(); err != nil {
+		return nil, err
+	}
+	st, err := s.pool.TaskStatus(ctx, req.TaskId)
+	if err != nil {
+		return nil, poolError(err)
+	}
+	return st, nil
+}
+
+func (s *AgentServer) TaskOutput(ctx context.Context, req *computev1.TaskOutputRequest) (*computev1.TaskOutputResponse, error) {
+	if err := validateAll(ctx, "TaskOutput", []validationCheck{
+		newCheck("task_id", func() error { return validator.ValidateTaskID(req.TaskId) }),
+	}); err != nil {
+		return nil, err
+	}
+	if err := s.poolUnavailable(); err != nil {
+		return nil, err
+	}
+	out, err := s.pool.TaskOutput(ctx, req.TaskId, req.MaxBytes)
+	if err != nil {
+		return nil, poolError(err)
+	}
+	return out, nil
+}
+
+func (s *AgentServer) CancelTask(ctx context.Context, req *computev1.CancelTaskRequest) (*computev1.TaskAck, error) {
+	if err := validateAll(ctx, "CancelTask", []validationCheck{
+		newCheck("task_id", func() error { return validator.ValidateTaskID(req.TaskId) }),
+	}); err != nil {
+		return nil, err
+	}
+	if err := s.poolUnavailable(); err != nil {
+		return nil, err
+	}
+	if err := s.pool.CancelTask(ctx, req.TaskId); err != nil {
+		return nil, poolError(err)
+	}
+	log.Info().Str("task_id", req.TaskId).Msg("task cancelled on node")
+	return &computev1.TaskAck{Accepted: true}, nil
 }
 
 func (s *AgentServer) AllocateMemory(ctx context.Context, req *computev1.MemoryAllocRequest) (*computev1.MemoryAllocResponse, error) {
 	if err := validateAll(ctx, "AllocateMemory", []validationCheck{
-		newCheck("allocation_id", func() error { return validator.ValidateAllocationID(req.AllocationId) }),
 		newCheck("size_bytes", func() error { return validator.ValidateMemorySize(req.SizeBytes) }),
 		newCheck("replication_factor", func() error { return validator.ValidateReplicationFactor(req.ReplicationFactor) }),
 	}); err != nil {
 		return nil, err
 	}
+	if err := s.poolUnavailable(); err != nil {
+		return nil, err
+	}
+
+	alloc, err := s.pool.AllocateRAM(ctx, req.NodeId, req.SizeBytes)
+	if err != nil {
+		log.Warn().Err(err).Uint64("size_bytes", req.SizeBytes).Msg("RAM allocation failed")
+		return nil, poolError(err)
+	}
+
 	log.Info().
-		Str("allocation_id", req.AllocationId).
-		Uint64("size_bytes", req.SizeBytes).
-		Msg("memory allocation requested")
+		Str("allocation_id", alloc.ID).
+		Str("node_id", alloc.NodeID).
+		Uint64("size_bytes", alloc.SizeBytes).
+		Msg("RAM pooled from node")
+
 	return &computev1.MemoryAllocResponse{
 		Success: true,
 		Handle: &computev1.MemoryHandle{
-			AllocationId: req.AllocationId,
-			SizeBytes:    req.SizeBytes,
+			AllocationId: alloc.ID,
+			NodeId:       alloc.NodeID,
+			SizeBytes:    alloc.SizeBytes,
 		},
 	}, nil
 }
 
 func (s *AgentServer) AllocateGPUMemory(ctx context.Context, req *computev1.GPUMemoryAllocRequest) (*computev1.GPUMemoryAllocResponse, error) {
 	if err := validateAll(ctx, "AllocateGPUMemory", []validationCheck{
-		newCheck("allocation_id", func() error { return validator.ValidateAllocationID(req.AllocationId) }),
 		newCheck("size_bytes", func() error { return validator.ValidateGPUMemorySize(req.SizeBytes) }),
 		newCheck("gpu_device_index", func() error { return validator.ValidateGPUDeviceIndex(req.GpuDeviceIndex) }),
 	}); err != nil {
 		return nil, err
 	}
+	if err := s.poolUnavailable(); err != nil {
+		return nil, err
+	}
+
+	alloc, err := s.pool.AllocateVRAM(ctx, req.NodeId, req.SizeBytes, req.GpuDeviceIndex)
+	if err != nil {
+		log.Warn().Err(err).Uint64("size_bytes", req.SizeBytes).Msg("VRAM allocation failed")
+		return nil, poolError(err)
+	}
+
 	log.Info().
-		Str("allocation_id", req.AllocationId).
-		Uint64("size_bytes", req.SizeBytes).
-		Msg("GPU memory allocation requested")
+		Str("allocation_id", alloc.ID).
+		Str("node_id", alloc.NodeID).
+		Int32("gpu", alloc.GPUIndex).
+		Uint64("size_bytes", alloc.SizeBytes).
+		Msg("VRAM pooled from node")
+
 	return &computev1.GPUMemoryAllocResponse{
 		Success: true,
 		Handle: &computev1.GPUHandle{
-			AllocationId: req.AllocationId,
-			SizeBytes:    req.SizeBytes,
+			AllocationId:   alloc.ID,
+			NodeId:         alloc.NodeID,
+			GpuDeviceIndex: alloc.GPUIndex,
+			SizeBytes:      alloc.SizeBytes,
 		},
 	}, nil
 }
 
-func (s *AgentServer) FreeMemory(ctx context.Context, req *computev1.FreeMemoryRequest) (*computev1.FreeMemoryResponse, error) {
-	if err := validateAll(ctx, "FreeMemory", []validationCheck{
-		newCheck("allocation_id", func() error { return validator.ValidateAllocationID(req.AllocationId) }),
-	}); err != nil {
+func (s *AgentServer) WriteMemory(ctx context.Context, req *computev1.WriteMemoryRequest) (*computev1.WriteMemoryResponse, error) {
+	if err := s.poolUnavailable(); err != nil {
 		return nil, err
 	}
-	log.Info().Str("allocation_id", req.AllocationId).Msg("memory free requested")
+	written, err := s.pool.WriteMemory(ctx, req.AllocationId, req.Offset, req.Data)
+	if err != nil {
+		return nil, poolError(err)
+	}
+	return &computev1.WriteMemoryResponse{Success: true, BytesWritten: written}, nil
+}
+
+func (s *AgentServer) ReadMemory(ctx context.Context, req *computev1.ReadMemoryRequest) (*computev1.ReadMemoryResponse, error) {
+	if err := s.poolUnavailable(); err != nil {
+		return nil, err
+	}
+	data, err := s.pool.ReadMemory(ctx, req.AllocationId, req.Offset, req.Length)
+	if err != nil {
+		return nil, poolError(err)
+	}
+	return &computev1.ReadMemoryResponse{Success: true, Data: data}, nil
+}
+
+func (s *AgentServer) FreeMemory(ctx context.Context, req *computev1.FreeMemoryRequest) (*computev1.FreeMemoryResponse, error) {
+	if err := s.poolUnavailable(); err != nil {
+		return nil, err
+	}
+	if err := s.pool.FreeAllocation(ctx, req.AllocationId); err != nil {
+		return nil, poolError(err)
+	}
+	log.Info().Str("allocation_id", req.AllocationId).Msg("pooled RAM released")
 	return &computev1.FreeMemoryResponse{Success: true}, nil
 }
 
 func (s *AgentServer) FreeGPUMemory(ctx context.Context, req *computev1.FreeGPUMemoryRequest) (*computev1.FreeGPUMemoryResponse, error) {
-	if err := validateAll(ctx, "FreeGPUMemory", []validationCheck{
-		newCheck("allocation_id", func() error { return validator.ValidateAllocationID(req.AllocationId) }),
-	}); err != nil {
+	if err := s.poolUnavailable(); err != nil {
 		return nil, err
 	}
-	log.Info().Str("allocation_id", req.AllocationId).Msg("GPU memory free requested")
+	if err := s.pool.FreeAllocation(ctx, req.AllocationId); err != nil {
+		return nil, poolError(err)
+	}
+	log.Info().Str("allocation_id", req.AllocationId).Msg("pooled VRAM released")
 	return &computev1.FreeGPUMemoryResponse{Success: true}, nil
 }

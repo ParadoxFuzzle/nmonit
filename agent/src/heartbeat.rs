@@ -48,6 +48,10 @@ pub enum ControlInstruction {
 pub struct HeartbeatConnection {
     /// This node's ID, stored once at registration time.
     node_id: String,
+    /// Per-node credential issued at registration. The agent presents it when
+    /// the control plane calls its NodeService; empty means the control plane
+    /// issues none and the shared agent token is used instead.
+    pub node_token: String,
     /// The heartbeat interval (milliseconds) as specified by the control plane.
     pub heartbeat_interval_ms: u64,
     /// Send side to feed heartbeat requests into the bidirectional gRPC stream.
@@ -71,12 +75,13 @@ impl HeartbeatConnection {
         &self,
         sequence: u64,
         utilization: NodeUtilization,
+        tasks: Vec<crate::compute::v1::TaskStatus>,
     ) -> anyhow::Result<()> {
         let req = HeartbeatRequest {
             node_id: self.node_id.clone(),
             sequence,
             utilization: Some(utilization),
-            tasks: vec![],
+            tasks,
         };
         self.request_tx
             .send(req)
@@ -109,6 +114,7 @@ impl HeartbeatManager {
         resources: NodeResources,
         agent_token: Option<String>,
         tls_config: Option<TlsConfig>,
+        node_address: String,
     ) -> anyhow::Result<HeartbeatConnection> {
         let mut endpoint = tonic::transport::Endpoint::from_shared(control_plane_addr.clone())
             .context("invalid control plane address")?
@@ -159,7 +165,9 @@ impl HeartbeatManager {
         // --- Step 1: Register (with optional auth token) ---
         let mut register_req = tonic::Request::new(RegisterRequest {
             node_id: node_id.clone(),
-            address: String::new(),
+            // Address of this node's NodeService: how the control plane reaches
+            // back to run work and reserve RAM/VRAM on this machine.
+            address: node_address,
             resources: Some(resources),
             agent_version: env!("CARGO_PKG_VERSION").to_string(),
         });
@@ -181,6 +189,21 @@ impl HeartbeatManager {
         }
 
         let heartbeat_ms = resp.heartbeat_interval_ms;
+        let node_token = resp.node_token.clone();
+
+        if node_token.is_empty() {
+            tracing::warn!(
+                "control plane issued no per-node credential; NodeService will accept the shared agent token"
+            );
+        } else if resp.node_token_ttl_seconds > 0 {
+            // The control plane stops presenting an expired credential and
+            // rejects this heartbeat stream; reconnecting re-registers us, which
+            // installs a fresh credential without restarting the agent.
+            tracing::info!(
+                ttl_seconds = resp.node_token_ttl_seconds,
+                "node credential will be renewed automatically when it expires"
+            );
+        }
 
         tracing::info!(
             cluster_id = %resp.cluster_id,
@@ -265,6 +288,7 @@ impl HeartbeatManager {
 
         Ok(HeartbeatConnection {
             node_id,
+            node_token,
             heartbeat_interval_ms: heartbeat_ms,
             request_tx,
             instruction_rx,
@@ -384,6 +408,7 @@ mod tests {
         let (tx, instruction_rx) = mpsc::channel::<ControlInstruction>(1);
         let mut conn = HeartbeatConnection {
             node_id: "test-node".into(),
+            node_token: String::new(),
             heartbeat_interval_ms: 5000,
             request_tx,
             instruction_rx,
@@ -407,6 +432,7 @@ mod tests {
         drop(tx);
         let mut conn = HeartbeatConnection {
             node_id: "n1".into(),
+            node_token: String::new(),
             heartbeat_interval_ms: 5000,
             request_tx,
             instruction_rx,
@@ -421,6 +447,7 @@ mod tests {
         let (_tx, instruction_rx) = mpsc::channel::<ControlInstruction>(1);
         let conn = HeartbeatConnection {
             node_id: "persistent-id".into(),
+            node_token: String::new(),
             heartbeat_interval_ms: 5000,
             request_tx,
             instruction_rx,
@@ -437,6 +464,7 @@ mod tests {
                 storage: None,
                 network: None,
             },
+            vec![],
         )
         .await
         .unwrap();
@@ -451,6 +479,7 @@ mod tests {
         let (_tx, instruction_rx) = mpsc::channel::<ControlInstruction>(1);
         let conn = HeartbeatConnection {
             node_id: "n1".into(),
+            node_token: String::new(),
             heartbeat_interval_ms: 5000,
             request_tx,
             instruction_rx,
@@ -469,6 +498,7 @@ mod tests {
                     storage: None,
                     network: None,
                 },
+                vec![],
             )
             .await;
         assert!(result.is_err());
