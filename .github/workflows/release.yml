@@ -49,9 +49,12 @@ jobs:
       - name: Build
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-        run: |
-          cargo build --release -p compute-agent --target ${{ matrix.target }}
-          "target/${{ matrix.target }}/release/compute-agent" --version
+        run: cargo build --release -p compute-agent --target ${{ matrix.target }}
+      - name: Report the version
+        # Only the native build can be executed on this runner; the arm64 binary
+        # is verified by `file` in the packaging step.
+        if: matrix.arch == 'amd64'
+        run: target/${{ matrix.target }}/release/compute-agent --version
       - name: Package
         run: |
           set -eu
@@ -97,7 +100,7 @@ jobs:
           set -eu
           version="${TAG#v}"
           bin="bin/compute"
-          [ "${GOOS}" = "windows" ] && bin="${bin}.exe"
+          if [ "${GOOS}" = "windows" ]; then bin="${bin}.exe"; fi
           mkdir -p bin
           go build -trimpath -ldflags "-s -w -X main.version=${version}" -o "${bin}" ./cmd/compute
           file "${bin}"
