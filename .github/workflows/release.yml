@@ -99,11 +99,10 @@ jobs:
         run: |
           set -eu
           version="${TAG#v}"
-          bin="bin/compute"
-          if [ "${GOOS}" = "windows" ]; then bin="${bin}.exe"; fi
           mkdir -p bin
-          go build -trimpath -ldflags "-s -w -X main.version=${version}" -o "${bin}" ./cmd/compute
-          file "${bin}"
+          out="${PWD}/bin/compute"
+          ( cd cli && go build -trimpath -ldflags "-s -w -X main.version=${version}" -o "${out}" ./cmd/compute )
+          file "${out}"
       - name: Package
         run: |
           set -eu
